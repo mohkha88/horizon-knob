@@ -1,0 +1,111 @@
+# Builds "Horizon Nav Dev" with the rotary knob buttons, from the public Horizon Maps source plus one patch (knob.patch).
+# It installs beside the official app and uses no keys or secrets. Run it from Actions > Build Horizon knob APK > Run workflow.
+name: Build Horizon knob APK
+on:
+  workflow_dispatch:
+permissions:
+  contents: read
+jobs:
+  apk:
+    runs-on: ubuntu-latest
+    timeout-minutes: 90
+    steps:
+      - uses: actions/checkout@v5
+        with:
+          repository: benbishop028-arch/Horizon-Maps
+          ref: 60abb7b1515027caa0c58cca782cb9a32e30b076
+      - name: Add the knob buttons
+        run: |
+          base64 -d <<'PATCH' | gunzip > "$RUNNER_TEMP/knob.patch"
+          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
+          PATCH
+          git apply --check "$RUNNER_TEMP/knob.patch"
+          git apply "$RUNNER_TEMP/knob.patch"
+          git diff --stat
+      - uses: actions/setup-java@v5
+        with:
+          distribution: temurin
+          java-version: 17
+      - name: Accept the Android licences
+        run: yes | "$ANDROID_HOME/cmdline-tools/latest/bin/sdkmanager" --licenses > /dev/null || true
+      # The same test key each time, so a later build installs over this one
+      - uses: actions/cache@v4
+        with:
+          path: ~/.android/debug.keystore
+          key: knob-debug-key
+      - uses: gradle/actions/setup-gradle@v5
+        with:
+          gradle-version: 8.14.4
+      - name: Test and build
+        run: gradle :app:testPublicDebugUnitTest --tests '*KnobListTest' :app:assemblePublicDebug
+      - uses: actions/upload-artifact@v6
+        with:
+          name: HorizonNavDev-knob
+          path: app/build/outputs/apk/public/debug/*.apk
+          if-no-files-found: error
