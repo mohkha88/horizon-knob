@@ -1,0 +1,656 @@
+diff --git a/app/build.gradle.kts b/app/build.gradle.kts
+index 86bcb99..fdf963e 100644
+--- a/app/build.gradle.kts
++++ b/app/build.gradle.kts
+@@ -56,6 +56,9 @@ android {
+         debug {
+             applicationIdSuffix = ".dev"
+             resValue("string", "app_name", "Horizon Nav Dev")
++            // (this copy updates itself from its own builds, not from the official releases: those are another app, without its changes)
++            buildConfigField("String", "UPDATE_REPO", "\"mohkha88/horizon-knob\"")
++            buildConfigField("String", "UPDATE_APK", "\"HorizonNavDev-knob.apk\"")
+         }
+         release {
+             isMinifyEnabled = true
+diff --git a/app/src/main/kotlin/com/headunit/launcher/NavEngine.kt b/app/src/main/kotlin/com/headunit/launcher/NavEngine.kt
+index fd82893..2b4a883 100644
+--- a/app/src/main/kotlin/com/headunit/launcher/NavEngine.kt
++++ b/app/src/main/kotlin/com/headunit/launcher/NavEngine.kt
+@@ -7139,8 +7139,9 @@ class NavEngine(private val ctx: Context, val prefs: Prefs, val map: MapBinding)
+         val min = ((sec - r.created) / 60L).toInt().coerceAtLeast(0)
+         val ago = when { min < 1 -> L.t("just now"); min < 60 -> L.t("{0} min ago", min); else -> L.t("{0} h ago", min / 60) }
+         val from = if (r.source == "user") L.t("From another driver · {0}", ago) else ago
+-        // (shown 9 s rather than 5, to leave time for the buttons; a report you've already voted on gets none)
+-        raiseAlert(if (kind == "mobilecam") "camera" else if (kind == "traffic") "jam" else "report", text, 9000, force = true,
++        // (shown 9 s rather than 5, to leave time for the buttons; a report you've already voted on gets none. 15 s on a car with a
++        // rotary knob, where it takes a few turns to get to them)
++        raiseAlert(if (kind == "mobilecam") "camera" else if (kind == "traffic") "jam" else "report", text, if (isCar && com.headunit.launcher.car.knobCar(prefs)) 15_000 else 9000, force = true,
+             voteId = if (r.id in sharedVoted) "" else r.id, sub = from)
+         speak(text, true)
+     }
+@@ -8543,7 +8544,8 @@ class NavEngine(private val ctx: Context, val prefs: Prefs, val map: MapBinding)
+                 evPieceEnd()
+                 navStartMs = 0L
+                 arrivalMoment(a)
+-                scope.launch { delay(20_000); if (arrival === a) dismissArrival() }
++                // (longer on a car with a rotary knob, where it takes a few turns to get to its buttons)
++                scope.launch { delay(if (isCar && com.headunit.launcher.car.knobCar(prefs)) 40_000 else 20_000); if (arrival === a) dismissArrival() }
+             }
+             arriveFlash = true
+             scope.launch { delay(7000); arriveFlash = false }
+diff --git a/app/src/main/kotlin/com/headunit/launcher/car/CarNav.kt b/app/src/main/kotlin/com/headunit/launcher/car/CarNav.kt
+index a3d5d0b..690fc04 100644
+--- a/app/src/main/kotlin/com/headunit/launcher/car/CarNav.kt
++++ b/app/src/main/kotlin/com/headunit/launcher/car/CarNav.kt
+@@ -83,6 +83,13 @@ import com.headunit.launcher.R
+ import com.headunit.launcher.TurnInfo
+ import java.util.TimeZone
+ 
++/**
++ * "Search bar and places on the map" is off, the setting for a car with a rotary knob and no touchscreen: the buttons the app draws
++ * on the map, which only a touch can press, are left off as well. (Not just any car that hasn't passed a tap on yet: a touchscreen
++ * car is one of those until its first tap, and it needs them there to tap.)
++ */
++internal fun dialOnly(p: Prefs): Boolean = !playCar && !p.b(PreferenceKeys.CAR_MAPUI, true)
++
+ /**
+  * Horizon Nav on Android Auto. Android Auto connects to this service when the phone is plugged into the car; the car screen shows
+  * the map (drawn by the app onto a surface Android Auto hands over) under Google's navigation layout: the turn card, the arrival
+@@ -220,7 +227,7 @@ class CarNavSession : Session() {
+                 // "navigate to …" while a route is being driven, on a car that passes taps on: asked about on the map (Add as a
+                 // stop / Go here instead) rather than throwing the trip away. The Assistant offers to add it as a stop, and
+                 // then sends the same plain "navigate" as for a new destination, so the app can't tell which was meant
+-                val ask = !asStop && e.driving() && e.prefs.b(PreferenceKeys.CAR_TAPS_SEEN, false)
++                val ask = !asStop && e.driving() && e.prefs.b(PreferenceKeys.CAR_TAPS_SEEN, false) && !knobCar(e.prefs)
+                 // (the route choice waits for a tap: hands-free there is no time to pick before a countdown starts the first route)
+                 if (!asStop) e.voiceAsked()
+                 android.util.Log.i("CarNav", "navigate intent: $raw stop=${t?.addStop} driving=${e.driving()} ask=$ask coords=${p != null}")
+@@ -349,7 +356,7 @@ class CarNavSession : Session() {
+         // the settings card over the map on cars that pass taps on to the app; Android Auto's own list on the others (a rotary
+         // knob can only reach Android Auto's screens)
+         screen.openSettings = {
+-            if (!playCar && Prefs(carContext.applicationContext).b(PreferenceKeys.CAR_TAPS_SEEN, false)) {
++            if (!playCar && !knobCar(Prefs(carContext.applicationContext))) {
+                 com.headunit.launcher.ui.CarSearch.open = false; com.headunit.launcher.ui.CarSettingsCard.open = true; screen.invalidate()
+             } else screen.screenManager.push(CarSettingsScreen(carContext, holder) { applyTheme() })
+         }
+@@ -795,6 +802,13 @@ class CarComposeOwner : androidx.lifecycle.LifecycleOwner, androidx.savedstate.S
+ /** The Google Play edition: menus and search use Android Auto's own screens, never panels drawn over the map (Google's review). */
+ internal val playCar: Boolean get() = com.headunit.launcher.BuildConfig.STORE == "play"
+ 
++/**
++ * A car worked with a rotary knob, which only reaches Android Auto's own buttons: one that has never passed a tap on, or one with
++ * "Search bar and places on the map" switched off (that setting is for knob cars, and it wins over a tap seen in another car).
++ * Search, Recent and Favourites are then in Android Auto's own row, and nothing opens as a card drawn over the map.
++ */
++internal fun knobCar(p: Prefs): Boolean = !playCar && (!p.b(PreferenceKeys.CAR_MAPUI, true) || !p.b(PreferenceKeys.CAR_TAPS_SEEN, false))
++
+ class MapScreen(carContext: CarContext, private val holder: CarHolder) : Screen(carContext) {
+     private val handler = Handler(Looper.getMainLooper())
+     private var running = false
+@@ -857,10 +871,12 @@ class MapScreen(carContext: CarContext, private val holder: CarHolder) : Screen(
+         // (while navigating it stays until a place is picked: it's how a stop is searched for)
+         if (e.previewing && (com.headunit.launcher.ui.CarSearch.open || com.headunit.launcher.ui.CarStops.open)) closeSearch()
+         if (e.route == null && com.headunit.launcher.ui.CarStops.open) closeSearch()
++        // "Share your reports with other drivers?" on a rotary knob car: asked on Android Auto's own screen, once the Report screen has closed
++        if (e.askShare && knobCar(e.prefs)) try { if (screenManager.top === this) screenManager.push(ShareAskScreen(carContext, e)) } catch (x: Exception) { }
+         val t = e.turn; val eta = e.eta
+         // Android Auto's buttons only change with the state (rebuilding them every second while the distance counts down made the
+         // host redo its layout for nothing); the turn and distance go to the car's displays through updateTrip
+-        val sig = "${guiding}|${e.previewing}|${e.active}|${e.routes.size}|${e.busy}|${e.simMode}|${e.faster?.savedMin}|${e.soundMode}|${e.demoNext}|${stopOnCard(e)}|${com.headunit.launcher.ui.CarSearch.open}|${com.headunit.launcher.ui.CarSettingsCard.open}|${com.headunit.launcher.ui.CarStops.open}|${e.resume != null}"
++        val sig = "${guiding}|${e.previewing}|${e.active}|${e.routes.size}|${e.busy}|${e.simMode}|${e.faster?.savedMin}|${e.soundMode}|${e.demoNext}|${stopOnCard(e)}|${com.headunit.launcher.ui.CarSearch.open}|${com.headunit.launcher.ui.CarSettingsCard.open}|${com.headunit.launcher.ui.CarStops.open}|${e.resume != null}|${knobCar(e.prefs)}|${voteId(e)}|${e.arrival != null}|${e.arrivalParking != null}|${e.tripFrom != null}|${e.places.slot("home") != null}|${e.routeZones.isNotEmpty()}"
+         if (sig != lastSig) { lastSig = sig; invalidate() }
+         val tsig = "${t?.maneuver}|${t?.street}|${t?.landmark}|${t?.exit}|${t?.dist?.let { Math.round(it / 10) }}|${eta?.secs?.let { Math.round(it / 30) }}|${eta?.dist?.let { Math.round(it / 100) }}|${System.identityHashCode(t?.lanes)}"
+         if (guiding && t != null && eta != null && tsig != lastTrip) {
+@@ -888,6 +904,20 @@ class MapScreen(carContext: CarContext, private val holder: CarHolder) : Screen(
+     private fun reportAction(): Action = (if (CarLayout.short) Action.Builder().setIcon(icon(R.drawable.ic_car_report)) else Action.Builder().setTitle(L.t("Report")))
+         .setOnClickListener { screenManager.push(ReportScreen(carContext, holder)) }.build()
+ 
++    /** Another driver's report is up, to be confirmed or marked as gone: its id, on a rotary knob car (others tap the buttons drawn on it). */
++    private fun voteId(e: NavEngine): String = if (knobCar(e.prefs)) e.alert?.voteId.orEmpty() else ""
++    /** Still there / Gone in place of the middle two buttons, so the first and last (Stop or Search, and Settings) don't move under the knob. */
++    private fun addVote(strip: ActionStrip.Builder, e: NavEngine, id: String) {
++        for (still in listOf(true, false)) strip.addAction(Action.Builder().setTitle(L.t(if (still) "Still there" else "Gone"))
++            .setOnClickListener { e.voteShared(id, still); invalidate() }.build())
++    }
++
++    /** One of the knob row's buttons: its name, or just its icon on a short car screen. */
++    private fun rowAction(title: String, res: Int, open: () -> Unit): Action =
++        (if (CarLayout.short) Action.Builder().setIcon(icon(res)) else Action.Builder().setTitle(L.t(title))).setOnClickListener { open() }.build()
++    private fun searchAction() = rowAction("Search", R.drawable.ic_car_search) { screenManager.push(SearchScreen(carContext, holder, mode = "ask")) }
++    private fun placesAction(title: String, res: Int, kind: String) = rowAction(title, res) { screenManager.push(PlacesScreen(carContext, holder, kind)) }
++
+     override fun onGetTemplate(): Template {
+         // (Android Auto brings its buttons back up when they're laid out again)
+         com.headunit.launcher.ui.CarButtons.poke()
+@@ -904,8 +934,18 @@ class MapScreen(carContext: CarContext, private val holder: CarHolder) : Screen(
+             if ((e?.routes?.size ?: 0) > 1) strip.addAction(Action.Builder().setTitle(L.t("Next route")).setOnClickListener {
+                 e?.let { en -> en.selectRoute((en.active + 1) % en.routes.size.coerceAtMost(3)) }; invalidate()
+             }.build())
++            // a clean air zone on the way: going round it, which was only on the card drawn on the map (with the demo drive on there's no room for it)
++            if (e != null && knobCar(e.prefs) && e.routeZones.isNotEmpty() && !e.prefs.b(PreferenceKeys.AVOIDZONES, false) && !e.prefs.b(PreferenceKeys.DEMO, false))
++                strip.addAction(Action.Builder().setTitle(L.t("Avoid zones")).setOnClickListener {
++                    e.prefs.put(PreferenceKeys.AVOIDZONES, true); e.dest?.let { e.startRoute(it, e.departMin, true) }; invalidate()
++                }.build())
+             strip.addAction(Action.Builder().setTitle(L.t("Cancel")).setOnClickListener { e?.endRoute(); invalidate() }.build())
+-            return NavigationTemplate.Builder().setActionStrip(strip.build()).build()
++            val pb = NavigationTemplate.Builder().setActionStrip(strip.build())
++            // (a rotary knob: moving the map and zooming here too, to look at the routes. No re-centre: it would leave the routes for the car)
++            if (e != null && knobCar(e.prefs)) pb.setMapActionStrip(ActionStrip.Builder().addAction(Action.PAN)
++                .addAction(Action.Builder().setIcon(icon(R.drawable.ic_car_plus)).setOnClickListener { e.zoom(0.7) }.build())
++                .addAction(Action.Builder().setIcon(icon(R.drawable.ic_car_minus)).setOnClickListener { e.zoom(-0.7) }.build()).build())
++            return pb.build()
+         }
+         // voice guidance: all / alerts only / off (the same as the app's sound button)
+         val soundIcon = when (e?.soundMode ?: 0) { 0 -> R.drawable.ic_car_sound_on; 1 -> R.drawable.ic_car_sound_alerts; else -> R.drawable.ic_car_sound_off }
+@@ -933,6 +973,15 @@ class MapScreen(carContext: CarContext, private val holder: CarHolder) : Screen(
+                 strip.addAction(Action.Builder().setTitle(L.t("End demo")).setOnClickListener { e.stopSim(); invalidate() }.build())
+                 strip.addAction(Action.Builder().setTitle("${e.simMode}\u00D7").setOnClickListener { e.cycleSimSpeed(); invalidate() }.build())
+                 strip.addAction(Action.Builder().setTitle(L.t("Skip turn")).setOnClickListener { e.skipTurn(); invalidate() }.build())
++            } else if (e != null && knobCar(e.prefs) && !demoOn) {
++                // a rotary knob: Search and Places (with Recent and Favourites in it) stay within reach while navigating. Sound and
++                // Report are in the settings list
++                strip.addAction(Action.Builder().setTitle(L.t("Stop")).setOnClickListener { e.endRoute(); invalidate() }.build())
++                val vote = voteId(e)
++                if (vote.isNotBlank()) addVote(strip, e, vote) else {
++                    strip.addAction(searchAction())
++                    strip.addAction(placesAction("Places", R.drawable.ic_car_star, ""))
++                }
+             } else {
+                 if (stopOnCard(e)) {
+                     // the route is ended from the trip card, which has only that button: the whole route and other ways to go are
+@@ -953,6 +1002,29 @@ class MapScreen(carContext: CarContext, private val holder: CarHolder) : Screen(
+             // the app's search card is over the map: Android Auto's buttons would sit on top of it, so there's just one to close it
+             // (which a rotary knob can reach too)
+             strip.addAction(Action.Builder().setIcon(icon(R.drawable.ic_car_close)).setOnClickListener { closeSearch() }.build())
++        } else if (e != null && knobCar(e.prefs)) {
++            // a rotary knob: the search and the places the app draws on the map can't be reached with it, so they're buttons here
++            // (Report is in the settings list; with a trip to carry on, Search, Recent and Favourites are together under Places)
++            val rp = e.resume
++            val arrived = e.arrival != null && e.route == null
++            if (rp != null && e.route == null && !arrived) strip.addAction(Action.Builder().setTitle(L.t("Carry on")).setOnClickListener { e.startRoute(rp, startNow = true); invalidate() }.build())
++            val vote = voteId(e)
++            // (Not now: the paused trip starts by itself after a few seconds, and saying no was only on the card drawn on the map)
++            if (arrived) {
++                // the arrival card's own buttons, while it's up: they're drawn on the map
++                strip.addAction(Action.Builder().setTitle(L.t("Done")).setOnClickListener { e.dismissArrival(); invalidate() }.build())
++                e.arrivalParking?.let { pk -> strip.addAction(Action.Builder().setTitle(L.t("Parking")).setOnClickListener { e.dismissArrival(); e.parkAt(pk, startNow = false); invalidate() }.build()) }
++                if (e.tripFrom != null && e.prefs.b(PreferenceKeys.ROUTEBACK, true)) strip.addAction(Action.Builder().setTitle(L.t("Route back")).setOnClickListener { e.routeBack(); invalidate() }.build())
++            } else if (rp != null && e.route == null) {
++                strip.addAction(Action.Builder().setTitle(L.t("Not now")).setOnClickListener { e.forgetResume(); invalidate() }.build())
++                strip.addAction(placesAction("Places", R.drawable.ic_car_star, ""))
++            } else if (vote.isNotBlank()) { strip.addAction(searchAction()); addVote(strip, e, vote) }
++            else {
++                strip.addAction(searchAction())
++                strip.addAction(placesAction("Recent", R.drawable.ic_car_history, "recent"))
++                strip.addAction(placesAction("Favourites", R.drawable.ic_car_star, "fav"))
++            }
++            strip.addAction(Action.Builder().setIcon(icon(R.drawable.ic_car_settings)).setOnClickListener { openSettings() }.build())
+         } else {
+             // Report has the Search button's place, and Search is the first row in Places. Every car gets Places: a rotary knob or
+             // the car's buttons can only reach Android Auto's own buttons, never the search bar and chips the app draws on the map
+@@ -970,8 +1042,12 @@ class MapScreen(carContext: CarContext, private val holder: CarHolder) : Screen(
+                 .setOnClickListener { screenManager.push(PlacesScreen(carContext, holder)) }.build())
+             strip.addAction(Action.Builder().setIcon(icon(R.drawable.ic_car_settings)).setOnClickListener { openSettings() }.build())
+         }
++        // (a car with only a rotary knob: Home, once it's set, in place of the hand that moves the map, which such cars may not show at all)
++        val home = if (e != null && dialOnly(e.prefs)) e.places.slot("home") else null
+         val mapStrip = ActionStrip.Builder()
+-            .addAction(Action.PAN)
++            .addAction(if (e == null || home == null) Action.PAN else Action.Builder().setIcon(icon(R.drawable.ic_car_home)).setOnClickListener {
++                if (e.driving()) screenManager.push(AskPlaceScreen(carContext, e, home)) else { e.startRoute(home); invalidate() }
++            }.build())
+             .addAction(Action.Builder().setIcon(icon(R.drawable.ic_car_plus)).setOnClickListener { e?.zoom(0.7) }.build())
+             .addAction(Action.Builder().setIcon(icon(R.drawable.ic_car_minus)).setOnClickListener { e?.zoom(-0.7) }.build())
+             .addAction(Action.Builder().setIcon(icon(R.drawable.ic_car_recenter)).setOnClickListener { e?.recenter(byUser = true) }.build())
+@@ -1317,9 +1393,43 @@ private fun distFrom(e: NavEngine?, p: Place): String {
+ }
+ 
+ /** Home, Work, your saved places, favourites and recent destinations: tap one to go. */
+-class PlacesScreen(carContext: CarContext, private val holder: CarHolder) : Screen(carContext) {
++class PlacesScreen(carContext: CarContext, private val holder: CarHolder,
++    /** "recent": only recent places; "fav": Home, Work, saved places and favourites; "" everything, with Search first. */
++    private val kind: String = "", private val page: Int = 0) : Screen(carContext) {
++    /**
++     * Recent, or Favourites, on their own (a rotary knob's buttons). Cars allow only a few rows in a list, so what doesn't fit is
++     * on a second page. Two at most: Android Auto allows five screens in a row from the map, and the last can't be a list, so
++     * Places > Recent > second page > "Add as a stop?" is as deep as it can go.
++     */
++    private fun oneKind(e: NavEngine?): Template {
++        val limit = try { carContext.getCarService(ConstraintManager::class.java).getContentLimit(ConstraintManager.CONTENT_LIMIT_TYPE_LIST) } catch (x: Exception) { 6 }
++        val list = ItemList.Builder().setNoItemsMessage(L.t(if (e == null) "Starting the map…" else "No saved or recent places yet"))
++        val all = ArrayList<Triple<String, Place, Pair<Int, Int>>>()
++        if (e != null && kind == "recent") for (p in e.places.recents()) all += Triple(p.name, p, R.drawable.ic_car_history to 0xFF9CA4BF.toInt())
++        else if (e != null) {
++            e.places.slot("home")?.let { all += Triple(L.t("Home"), it, R.drawable.ic_car_home to 0xFF4C8DFF.toInt()) }
++            e.places.slot("work")?.let { all += Triple(L.t("Work"), it, R.drawable.ic_car_work to 0xFFF29900.toInt()) }
++            for (p in e.places.favourites().sortedWith(Comparator { a, b -> java.text.Collator.getInstance(L.locale).compare(a.name, b.name) }))
++                all += Triple(p.name, p, R.drawable.ic_car_star to 0xFFF2C230.toInt())
++            for (c in e.places.customs()) all += Triple(if (c.group.isNotBlank()) "${c.label} · ${c.group}" else c.label, c.place, R.drawable.ic_car_star to 0xFF12A4B4.toInt())
++        }
++        val max = limit.coerceIn(2, 12)
++        val (rows, more) = pageOf(all.distinctBy { "%.4f,%.4f".format(it.second.pos.lat, it.second.pos.lon) }.take(2 * max - 1), page, max)
++        for ((label, p, ic) in rows) {
++            val r = Row.Builder().setTitle(label).setImage(rowIcon(carContext, ic.first, ic.second))
++            val line = listOf(distFrom(e, p), if (label == p.name) p.sub else p.name).filter { it.isNotBlank() }.joinToString(" · ")
++            if (line.isNotBlank()) r.addText(line)
++            r.setOnClickListener { if (e != null) go(e, p) }
++            list.addItem(r.build())
++        }
++        if (more > 0) list.addItem(Row.Builder().setTitle(L.t("{0} more", more)).setBrowsable(true)
++            .setOnClickListener { screenManager.push(PlacesScreen(carContext, holder, kind, page + 1)) }.build())
++        return ListTemplate.Builder().setTitle(L.t(if (kind == "recent") "Recent" else "Favourites")).setHeaderAction(Action.BACK).setSingleList(list.build()).build()
++    }
++
+     override fun onGetTemplate(): Template {
+         val e = holder.engine
++        if (kind.isNotEmpty()) return oneKind(e)
+         val limit = try { carContext.getCarService(ConstraintManager::class.java).getContentLimit(ConstraintManager.CONTENT_LIMIT_TYPE_LIST) } catch (x: Exception) { 6 }
+         val list = ItemList.Builder().setNoItemsMessage(L.t(if (e == null) "Starting the map…" else "No saved or recent places yet"))
+         // Search first: on cars that don't pass taps on to the map, this is the way in to it (the Search button is Report now)
+@@ -1329,6 +1439,16 @@ class PlacesScreen(carContext: CarContext, private val holder: CarHolder) : Scre
+                 .setImage(rowIcon(carContext, R.drawable.ic_car_search, 0xFF9CA4BF.toInt()))
+                 .setOnClickListener { screenManager.push(SearchScreen(carContext, holder)) }.build())
+             shownRows = 1
++            // (a rotary knob: all the recent places and all the favourites, however few rows this car allows)
++            if (knobCar(e.prefs)) {
++                list.addItem(Row.Builder().setTitle(L.t("Recent")).setImage(rowIcon(carContext, R.drawable.ic_car_history, 0xFF9CA4BF.toInt())).setBrowsable(true)
++                    .setOnClickListener { screenManager.push(PlacesScreen(carContext, holder, "recent")) }.build())
++                list.addItem(Row.Builder().setTitle(L.t("Favourites")).setImage(rowIcon(carContext, R.drawable.ic_car_star, 0xFFF2C230.toInt())).setBrowsable(true)
++                    .setOnClickListener { screenManager.push(PlacesScreen(carContext, holder, "fav")) }.build())
++                list.addItem(Row.Builder().setTitle(L.t("Nearby")).setImage(rowIcon(carContext, R.drawable.ic_car_fuel, 0xFFEA4335.toInt())).setBrowsable(true)
++                    .setOnClickListener { screenManager.push(NearbyKindsScreen(carContext, holder)) }.build())
++                shownRows = 4
++            }
+         }
+         if (e != null) {
+             // (label, place, icon, colour) in the app's colours: Home blue, Work amber, saved teal, favourites gold, recent grey
+@@ -1365,11 +1485,30 @@ class PlacesScreen(carContext: CarContext, private val holder: CarHolder) : Scre
+     }
+ 
+     private fun go(e: NavEngine, p: Place) {
++        if (e.driving() && knobCar(e.prefs)) { screenManager.push(AskPlaceScreen(carContext, e, p)); return }
+         e.startRoute(p)
+         screenManager.popToRoot()
+     }
+ }
+ 
++/** One page of a list where a car allows [max] rows, and how many are left for the next (the last row then opens it). */
++internal fun <T> pageOf(all: List<T>, page: Int, max: Int): Pair<List<T>, Int> {
++    val rest = all.drop(page * (max - 1))
++    return if (rest.size <= max) rest to 0 else rest.take(max - 1) to rest.size - (max - 1)
++}
++
++/** A place picked while driving, on a car with a rotary knob: a stop on the way, or where to go instead (the app's card for this is drawn on the map). */
++class AskPlaceScreen(carContext: CarContext, private val engine: NavEngine, private val p: Place) : Screen(carContext) {
++    override fun onGetTemplate(): Template =
++        androidx.car.app.model.MessageTemplate.Builder(p.sub.ifBlank { p.name }.ifBlank { L.t("Destination") })
++            .setTitle(p.name.ifBlank { L.t("Destination") })
++            .setHeaderAction(Action.BACK)
++            // (the trip may have ended while this was up: then it's simply where to go)
++            .addAction(Action.Builder().setTitle(L.t("Add as a stop")).setOnClickListener { if (engine.driving()) engine.addStop(p) else engine.startRoute(p); screenManager.popToRoot() }.build())
++            .addAction(Action.Builder().setTitle(L.t("Go here instead")).setOnClickListener { engine.startRoute(p); screenManager.popToRoot() }.build())
++            .build()
++}
++
+ /** "Report here": police, crash, hazard, broken down or mobile camera, saved where you are (the same reports as the phone's). */
+ /**
+  * Other routes while navigating (from Settings): asks for them, then lists them with how they compare, to pick with a touch or the
+@@ -1385,7 +1524,12 @@ class AltRoutesScreen(carContext: CarContext, private val holder: CarHolder) : S
+     init {
+         holder.engine?.let { it.findAlternatives(); asked = System.currentTimeMillis(); handler.postDelayed(poll, 1500) }
+         lifecycle.addObserver(object : androidx.lifecycle.DefaultLifecycleObserver {
+-            override fun onDestroy(owner: androidx.lifecycle.LifecycleOwner) { handler.removeCallbacks(poll) }
++            override fun onDestroy(owner: androidx.lifecycle.LifecycleOwner) {
++                handler.removeCallbacks(poll)
++                // left without picking one: looking for them also opened the routes box drawn on the map, which puts the turn card,
++                // the trip card and the speed away until it's closed, and only a tap could close it
++                try { holder.engine?.let { if (it.altListOpen) it.closeAlternatives() } } catch (e: Exception) { }
++            }
+         })
+     }
+ 
+@@ -1410,6 +1554,86 @@ class AltRoutesScreen(carContext: CarContext, private val holder: CarHolder) : S
+     }
+ }
+ 
++/** "Share your reports with other drivers?" for a rotary knob, which can't reach the card drawn on the map. Back leaves it for the next report. */
++class ShareAskScreen(carContext: CarContext, private val engine: NavEngine) : Screen(carContext) {
++    init {
++        lifecycle.addObserver(object : DefaultLifecycleObserver { override fun onDestroy(owner: LifecycleOwner) { engine.askShare = false } })
++    }
++    private fun answer(yes: Boolean) { engine.setShareReports(yes); screenManager.pop() }
++    override fun onGetTemplate(): Template = androidx.car.app.model.MessageTemplate.Builder(
++        L.t("Your report would show on other Horizon drivers' maps, and theirs on yours.") + " " +
++            L.t("What is sent: the type of report, where it is and which way you were going, with a random number made on this unit. Never your name, your account, your route or your speed."))
++        .setTitle(L.t("Share your reports with other drivers?")).setHeaderAction(Action.BACK)
++        .addAction(Action.Builder().setTitle(L.t("Share")).setOnClickListener { answer(true) }.build())
++        .addAction(Action.Builder().setTitle(L.t("Keep on this unit")).setOnClickListener { answer(false) }.build())
++        .build()
++}
++
++/** The stops on the way, for a rotary knob: pick one to move it or take it off (the stops card is drawn on the map). */
++class StopsScreen(carContext: CarContext, private val holder: CarHolder) : Screen(carContext) {
++    override fun onGetTemplate(): Template {
++        val e = holder.engine
++        val limit = try { carContext.getCarService(ConstraintManager::class.java).getContentLimit(ConstraintManager.CONTENT_LIMIT_TYPE_LIST) } catch (x: Exception) { 6 }
++        val list = ItemList.Builder().setNoItemsMessage(L.t("No stops yet. Add one and the route goes through it on the way."))
++        if (e != null) for ((i, p) in e.via.take(limit.coerceIn(1, 12)).withIndex()) {
++            val r = Row.Builder().setTitle("${i + 1}. ${p.name}").setImage(rowIcon(carContext, R.drawable.ic_car_pin, 0xFF4C8DFF.toInt())).setBrowsable(true)
++            val eta = e.stopEtas.firstOrNull { it.place === p }
++            val line = if (eta != null) eta.arrive + " · " + Geo.fmtDur(eta.secs) else p.sub
++            if (line.isNotBlank()) r.addText(line)
++            r.setOnClickListener { screenManager.push(StopScreen(carContext, e, i, p)) }
++            list.addItem(r.build())
++        }
++        return ListTemplate.Builder().setTitle(L.t("Stops on the way")).setHeaderAction(Action.BACK).setSingleList(list.build()).build()
++    }
++}
++
++/** The stops with number [i] moved [by] places, or taken off (null). */
++internal fun <T> stopMoved(l: List<T>, i: Int, by: Int?): List<T> {
++    if (i !in l.indices) return l
++    if (by == null) return l.filterIndexed { n, _ -> n != i }
++    val to = i + by
++    if (to !in l.indices) return l
++    return l.toMutableList().also { it.add(to, it.removeAt(i)) }
++}
++
++/** One stop: earlier, later or off. The route is worked out again straight away, and the list of stops comes back. */
++class StopScreen(carContext: CarContext, private val engine: NavEngine, private val i: Int, private val p: Place) : Screen(carContext) {
++    private fun change(by: Int?) {
++        // (passed, or changed on the phone, while this was up: then nothing is touched)
++        if (engine.driving() && engine.via.getOrNull(i) === p) engine.setStops(stopMoved(engine.via, i, by))
++        screenManager.pop()
++    }
++    override fun onGetTemplate(): Template {
++        val list = ItemList.Builder()
++        if (i > 0) list.addItem(Row.Builder().setTitle(L.t("Earlier")).setOnClickListener { change(-1) }.build())
++        if (i < engine.via.size - 1) list.addItem(Row.Builder().setTitle(L.t("Later")).setOnClickListener { change(1) }.build())
++        list.addItem(Row.Builder().setTitle(L.t("Remove")).setOnClickListener { change(null) }.build())
++        return ListTemplate.Builder().setTitle(p.name.ifBlank { L.t("Stop") }).setHeaderAction(Action.BACK).setSingleList(list.build()).build()
++    }
++}
++
++/** What to look for nearby (or along the route, while navigating), for a rotary knob: the same searches as the round buttons drawn on the map. */
++class NearbyKindsScreen(carContext: CarContext, private val holder: CarHolder) : Screen(carContext) {
++    override fun onGetTemplate(): Template {
++        val limit = try { carContext.getCarService(ConstraintManager::class.java).getContentLimit(ConstraintManager.CONTENT_LIMIT_TYPE_LIST) } catch (x: Exception) { 6 }
++        val lorry = holder.engine?.prefs?.s(PreferenceKeys.VEHICLE, "car") == "lorry"
++        val kinds = listOf(
++            Triple("fuel", "Fuel", R.drawable.ic_car_fuel to 0xFFEA4335.toInt()),
++            Triple("cheapfuel", "Cheapest fuel", R.drawable.ic_car_fuel to 0xFF34A853.toInt()),
++            Triple("groceries", "Supermarkets", R.drawable.ic_car_cart to 0xFF7CB342.toInt()),
++            if (lorry) Triple("lorrypark", "Lorry parks", R.drawable.ic_car_parking to 0xFF4C8DFF.toInt()) else Triple("parking", "Parking", R.drawable.ic_car_parking to 0xFF4C8DFF.toInt()),
++            Triple("food", "Food", R.drawable.ic_car_food to 0xFFF29900.toInt()),
++            Triple("coffee", "Coffee", R.drawable.ic_car_coffee to 0xFFA56BFF.toInt()),
++            Triple("services", "Services", R.drawable.ic_car_pin to 0xFF00A3A3.toInt()),
++            Triple("charging", "Charging", R.drawable.ic_car_charging to 0xFF34A853.toInt()),
++        ).let { l -> if (holder.engine?.hideFuel == true) l.sortedBy { if (it.first == "charging") 0 else if (it.first.endsWith("fuel")) 2 else 1 } else l }
++        val list = ItemList.Builder()
++        for ((kind, name, ic) in kinds.take(limit.coerceIn(1, 12))) list.addItem(Row.Builder().setTitle(L.t(name)).setImage(rowIcon(carContext, ic.first, ic.second)).setBrowsable(true)
++            .setOnClickListener { screenManager.push(if (kind == "cheapfuel") NearbyScreen(carContext, holder, "fuel", cheapest = true) else NearbyScreen(carContext, holder, kind)) }.build())
++        return ListTemplate.Builder().setTitle(L.t("Nearby")).setHeaderAction(Action.BACK).setSingleList(list.build()).build()
++    }
++}
++
+ /** One of your reports, tapped on the car's map: Remove takes just that one away, Keep goes back to the map. */
+ class RemoveReportScreen(carContext: CarContext, private val engine: NavEngine, private val r: NavEngine.Report) : Screen(carContext) {
+     override fun onGetTemplate(): Template {
+@@ -1492,6 +1716,11 @@ class SearchScreen(carContext: CarContext, private val holder: CarHolder, initia
+         if (e.pendingSave != null) { e.pickPlace(p); return }
+         when { mode == "stop" && e.driving() -> e.addStop(p); mode == "ask" -> e.goOrAsk(p); else -> e.startRoute(p) }
+     }
++    /** A row picked by hand: on a knob car, while driving, asked about on Android Auto's own screen. */
++    private fun picked(e: NavEngine?, p: Place) {
++        if (e != null && e.driving() && mode != "stop" && e.pendingSave == null && knobCar(e.prefs)) { screenManager.push(AskPlaceScreen(carContext, e, p)); return }
++        go(e, p); screenManager.popToRoot()
++    }
+     private var query = initial
+     private var shown: List<Place> = emptyList()
+     private val handler = Handler(Looper.getMainLooper())
+@@ -1597,7 +1826,7 @@ class SearchScreen(carContext: CarContext, private val holder: CarHolder, initia
+                 val r = Row.Builder().setTitle(label).setImage(rowIcon(carContext, ic.first, ic.second))
+                 val line = listOf(distFrom(e, p), if (label == p.name) p.sub else p.name).filter { it.isNotBlank() }.joinToString(" · ")
+                 if (line.isNotBlank()) r.addText(line)
+-                r.setOnClickListener { go(e, p); screenManager.popToRoot() }
++                r.setOnClickListener { picked(e, p) }
+                 list.addItem(r.build())
+             }
+         }
+@@ -1607,7 +1836,7 @@ class SearchScreen(carContext: CarContext, private val holder: CarHolder, initia
+             val r = Row.Builder().setTitle(p.name).setImage(logoIcon(p) ?: rowIcon(carContext, R.drawable.ic_car_pin, 0xFFEA4335.toInt()))
+             val line = listOf(distFrom(e, p), p.sub).filter { it.isNotBlank() }.joinToString(" · ")
+             if (line.isNotBlank()) r.addText(line)
+-            r.setOnClickListener { go(e, p); screenManager.popToRoot() }
++            r.setOnClickListener { picked(e, p) }
+             list.addItem(r.build())
+         }
+         val b = SearchTemplate.Builder(object : SearchTemplate.SearchCallback {
+@@ -1638,7 +1867,9 @@ class SearchScreen(carContext: CarContext, private val holder: CarHolder, initia
+ }
+ 
+ /** Fuel, charging, food, coffee or parking near you (or along the route): the same search as the app's chips. Tap one to go. */
+-class NearbyScreen(carContext: CarContext, private val holder: CarHolder, private val kind: String) : Screen(carContext) {
++class NearbyScreen(carContext: CarContext, private val holder: CarHolder, private val kind: String,
++    /** Fuel by price rather than distance: a list of its own, as a list that re-sorts itself counts as another screen to Android Auto. */
++    private val cheapest: Boolean = false) : Screen(carContext) {
+     private val handler = Handler(Looper.getMainLooper())
+     private var shown: List<com.headunit.launcher.Nearby>? = null
+     private var busyShown = true
+@@ -1653,6 +1884,7 @@ class NearbyScreen(carContext: CarContext, private val holder: CarHolder, privat
+     }
+ 
+     init {
++        if (kind == "fuel") holder.engine?.nearbySort = if (cheapest) "cheap" else "near"
+         holder.engine?.loadNearby(kind, false)
+         lifecycle.addObserver(object : DefaultLifecycleObserver {
+             override fun onStart(owner: LifecycleOwner) {
+@@ -1662,13 +1894,13 @@ class NearbyScreen(carContext: CarContext, private val holder: CarHolder, privat
+             }
+             override fun onStop(owner: LifecycleOwner) { handler.removeCallbacks(poll) }
+             // the places drawn on the map go with the list (picking one already cleared them)
+-            override fun onDestroy(owner: LifecycleOwner) { holder.engine?.clearNearby() }
++            override fun onDestroy(owner: LifecycleOwner) { holder.engine?.let { it.clearNearby(); if (cheapest) it.nearbySort = "near" } }
+         })
+     }
+ 
+-    private val title = if (kind.contains(':')) kind.substringAfter(':') else L.t(when (kind) { "fuel" -> "Fuel"; "charging" -> "Charging"; "food" -> "Food"; "coffee" -> "Coffee"; "parking" -> "Parking"; "toilets" -> "Toilets"; "services" -> "Services"; "lorrypark" -> "Lorry parks"; "places" -> "Your places"; "tracks" -> "Your tracks"; else -> "Nearby" })
+-    private val iconRes = when (kind) { "fuel" -> R.drawable.ic_car_fuel; "charging" -> R.drawable.ic_car_charging; "food" -> R.drawable.ic_car_food; "coffee" -> R.drawable.ic_car_coffee; "parking" -> R.drawable.ic_car_parking; else -> R.drawable.ic_car_pin }
+-    private val tint = when (kind) { "fuel" -> 0xFFEA4335.toInt(); "charging" -> 0xFF34A853.toInt(); "food" -> 0xFFF29900.toInt(); "coffee" -> 0xFFA56BFF.toInt(); else -> 0xFF4C8DFF.toInt() }
++    private val title = if (kind.contains(':')) kind.substringAfter(':') else L.t(when (kind) { "fuel" -> if (cheapest) "Cheapest fuel" else "Fuel"; "charging" -> "Charging"; "food" -> "Food"; "coffee" -> "Coffee"; "groceries" -> "Supermarkets"; "parking" -> "Parking"; "toilets" -> "Toilets"; "services" -> "Services"; "lorrypark" -> "Lorry parks"; "places" -> "Your places"; "tracks" -> "Your tracks"; else -> "Nearby" })
++    private val iconRes = when (kind) { "fuel" -> R.drawable.ic_car_fuel; "charging" -> R.drawable.ic_car_charging; "food" -> R.drawable.ic_car_food; "coffee" -> R.drawable.ic_car_coffee; "groceries" -> R.drawable.ic_car_cart; "parking" -> R.drawable.ic_car_parking; else -> R.drawable.ic_car_pin }
++    private val tint = when (kind) { "fuel" -> 0xFFEA4335.toInt(); "charging" -> 0xFF34A853.toInt(); "food" -> 0xFFF29900.toInt(); "coffee" -> 0xFFA56BFF.toInt(); "groceries" -> 0xFF7CB342.toInt(); else -> 0xFF4C8DFF.toInt() }
+ 
+     override fun onGetTemplate(): Template {
+         val e = holder.engine
+@@ -1730,6 +1962,14 @@ class CarSettingsScreen(carContext: CarContext, private val holder: CarHolder, p
+         // reached with a rotary knob too)
+         if (e != null && e.route != null && !e.previewing) rows += Row.Builder().setTitle(L.t("End route"))
+             .setOnClickListener { e.endRoute(); screenManager.popToRoot() }.build()
++        // (a rotary knob's row has Search and the places in Report's place)
++        if (e != null && knobCar(prefs)) rows += Row.Builder().setTitle(L.t("Report")).setImage(CarIcon.Builder(IconCompat.createWithResource(carContext, R.drawable.ic_car_report)).build())
++            .setOnClickListener { screenManager.push(ReportScreen(carContext, holder)) }.build()
++        // (Fuel, parking and the like: under Places while navigating, but with no route that row has Recent and Favourites instead of Places)
++        if (e != null && knobCar(prefs) && !e.driving()) rows += Row.Builder().setTitle(L.t("Nearby")).setImage(rowIcon(carContext, R.drawable.ic_car_fuel, 0xFFEA4335.toInt())).setBrowsable(true)
++            .setOnClickListener { screenManager.push(NearbyKindsScreen(carContext, holder)) }.build()
++        if (e != null && knobCar(prefs) && e.driving() && e.via.isNotEmpty()) rows += Row.Builder().setTitle(L.t("Stops on the way")).setBrowsable(true)
++            .setOnClickListener { screenManager.push(StopsScreen(carContext, holder)) }.build()
+         // a stop on the way (searched for with the car's keyboard or voice; what's picked is added, keeping where you're going)
+         if (e != null && e.driving()) rows += Row.Builder().setTitle(L.t("Add a stop"))
+             .addText(if (e.via.isEmpty()) L.t("Search for a place on the way") else e.via.joinToString(" › ") { it.name })
+diff --git a/app/src/main/kotlin/com/headunit/launcher/ui/CarOverlay.kt b/app/src/main/kotlin/com/headunit/launcher/ui/CarOverlay.kt
+index dc05f4a..26ffaa6 100644
+--- a/app/src/main/kotlin/com/headunit/launcher/ui/CarOverlay.kt
++++ b/app/src/main/kotlin/com/headunit/launcher/ui/CarOverlay.kt
+@@ -517,7 +517,9 @@ private fun CarScreenBody(engine: NavEngine, a: android.graphics.Rect?, actions:
+         val searchBtnCar = mapUiOn && engine.prefs.b(PreferenceKeys.SEARCH_BUTTON, false)
+         val mapUi = mapUiOn && !(uiAsleep && !CarSearch.open) && !searchBtnCar
+         // (the sound button when not navigating can be left off: Settings > Android Auto)
+-        val soundBtn = engine.prefs.b(PreferenceKeys.CAR_SOUND_BTN, true)
++        // (a car with only a rotary knob: buttons drawn on the map can't be pressed, so they're left off; see dialOnly)
++        val dial = com.headunit.launcher.car.dialOnly(engine.prefs)
++        val soundBtn = engine.prefs.b(PreferenceKeys.CAR_SOUND_BTN, true) && !dial
+         // (whether there's a turn, and whether its card is slim, are read here; the turn itself, which changes every few metres, only in
+         // the card, so the rest of the car screen isn't redrawn several times a second)
+         val hasTurn by remember { derivedStateOf { engine.turn != null } }
+@@ -653,7 +655,7 @@ private fun CarScreenBody(engine: NavEngine, a: android.graphics.Rect?, actions:
+                     CompositionLocalProvider(LocalDensity provides Density(dens.density * speedScale, dens.fontScale)) { ImmSpeed(engine) }
+                 }
+                 if (tripCol && !colAway) Box(Modifier.onSizeChanged { tripColH = it.height }) {
+-                    CompositionLocalProvider(LocalDensity provides Density(dens.density * cardScale, dens.fontScale)) { TripColumn(engine, showEnd = !tile) }
++                    CompositionLocalProvider(LocalDensity provides Density(dens.density * cardScale, dens.fontScale)) { TripColumn(engine, showEnd = !tile && !dial) }
+                 }
+                 if (!tile && tripCol && !colAway) Box(Modifier.heightIn(max = optionalRoom).clipToBounds().onSizeChanged { optionalColH = it.height }) {
+                     CompositionLocalProvider(LocalDensity provides Density(dens.density * cardScale, dens.fontScale)) {
+@@ -778,13 +780,14 @@ private fun CarScreenBody(engine: NavEngine, a: android.graphics.Rect?, actions:
+         AnimatedVisibility(alert != null && !altsOpen && !worksPopup && !alertOnTrip, modifier = alertMod, enter = fadeIn(), exit = fadeOut()) { alert?.let { a ->
+             // (the speed limit pop-up follows Speed-limit sign size, like the sign itself: it was small on an 8-inch screen, José Antonio Arriaga)
+             val ls = if (a.kind == "limit") engine.prefs.i(PreferenceKeys.CAR_LIMIT_SIZE, 100).coerceIn(80, 170) / 100f else 1f
+-            val vote = { id: String, still: Boolean -> engine.voteShared(id, still) }
++            val vote: ((String, Boolean) -> Unit)? = if (dial) null else ({ id, still -> engine.voteShared(id, still) })
+             if (c.dock) CompositionLocalProvider(LocalDensity provides Density(dens.density * cardScale, dens.fontScale)) { DockAlertCard(engine, Modifier.widthIn(max = 420.dp), car = true) }
+             else if (ls == 1f) AlertBanner(a, car = true, onVote = vote) else CompositionLocalProvider(LocalDensity provides Density(dens.density * ls, dens.fontScale)) { AlertBanner(a, car = true, onVote = vote) }
+         } }
+ 
+         // the first report made on Android Auto: may it be shared with other drivers? (asked once, over the map)
+-        if (engine.askShare && !searching && !settingsOpen) ShareReportsCard(engine, car = true,
++        // (a rotary knob gets it on Android Auto's own screen instead, see ShareAskScreen)
++        if (engine.askShare && !searching && !settingsOpen && !com.headunit.launcher.car.knobCar(engine.prefs)) ShareReportsCard(engine, car = true,
+             Modifier.align(Alignment.Center).padding(start = left, top = top, end = insR + 8.dp, bottom = bottom))
+ 
+         // the search card: over the map from the left edge to Android Auto's zoom buttons (its other buttons give way to one
+@@ -838,7 +841,7 @@ private fun CarScreenBody(engine: NavEngine, a: android.graphics.Rect?, actions:
+                         Box(Modifier.weight(1f)) { hazards() }
+                         Box(Modifier.padding(start = 30.dp, top = 14.dp)) { CompositionLocalProvider(LocalDensity provides Density(dens.density * speedScale, dens.fontScale)) { ImmSpeed(engine) } }
+                     }
+-                    if (guiding) CompositionLocalProvider(LocalDensity provides Density(dens.density * cardScale, dens.fontScale)) { Box(Modifier.onSizeChanged { tripPx = it.height }) { TripCard(engine, actions, alertAlone = alertAlone, fill = !small, oneLine = small, buttonsShown = !tile, bar = !slim) } }
++                    if (guiding) CompositionLocalProvider(LocalDensity provides Density(dens.density * cardScale, dens.fontScale)) { Box(Modifier.onSizeChanged { tripPx = it.height }) { TripCard(engine, actions, alertAlone = alertAlone, fill = !small, oneLine = small, buttonsShown = !tile && !dial, bar = !slim) } }
+                 }
+             } else {
+                 var leftColW by remember { mutableStateOf(0) }
+@@ -870,14 +873,14 @@ private fun CarScreenBody(engine: NavEngine, a: android.graphics.Rect?, actions:
+                         Row(verticalAlignment = Alignment.Bottom, horizontalArrangement = Arrangement.spacedBy(10.dp)) {
+                             CompositionLocalProvider(LocalDensity provides Density(dens.density * speedScale, dens.fontScale)) { ImmSpeed(engine) }
+                             // (allowed to shrink, so on the narrowest tiles it gives way rather than pushing past the edge)
+-                            if (guiding && carTripAt == "auto" && !tripDocked && !tripCol) Box(Modifier.weight(1f, fill = false)) { CompositionLocalProvider(LocalDensity provides Density(dens.density * cardScale, dens.fontScale)) { TripCard(engine, actions, alertAlone = alertAlone, fill = false, oneLine = small, buttonsShown = !tile, bar = !slim) } }
++                            if (guiding && carTripAt == "auto" && !tripDocked && !tripCol) Box(Modifier.weight(1f, fill = false)) { CompositionLocalProvider(LocalDensity provides Density(dens.density * cardScale, dens.fontScale)) { TripCard(engine, actions, alertAlone = alertAlone, fill = false, oneLine = small, buttonsShown = !tile && !dial, bar = !slim) } }
+                         }
+                     } else if (guiding && carTripAt == "auto" && !tripDocked && !tripCol) {
+                         // as wide as the turn card above it (with more than a couple of buttons picked for it, it needs its own width)
+                         // (Add stop doesn't count: it sits at the end of the route bar, not among the buttons)
+                         val sameW = (carTripButtonsOn(engine.prefs) - "stop").size <= 2
+                         Box(if (sameW) Modifier.width(turnCardW) else Modifier) {
+-                            CompositionLocalProvider(LocalDensity provides Density(dens.density * cardScale, dens.fontScale)) { TripCard(engine, actions, alertAlone = alertAlone, fill = sameW, oneLine = small, buttonsShown = !tile, bar = !slim, minW = if (sameW) 0.dp else turnCardW / cardScale) }
++                            CompositionLocalProvider(LocalDensity provides Density(dens.density * cardScale, dens.fontScale)) { TripCard(engine, actions, alertAlone = alertAlone, fill = sameW, oneLine = small, buttonsShown = !tile && !dial, bar = !slim, minW = if (sameW) 0.dp else turnCardW / cardScale) }
+                         }
+                     }
+                 }
+@@ -914,13 +917,13 @@ private fun CarScreenBody(engine: NavEngine, a: android.graphics.Rect?, actions:
+                     contentAlignment = Alignment.BottomCenter,
+                 ) {
+                     CompositionLocalProvider(LocalDensity provides Density(dens.density * cardScale, dens.fontScale)) {
+-                        Box(Modifier.onSizeChanged { dockH = it.height }) { TripCard(engine, actions, alertAlone = alertAlone, fill = false, oneLine = true, buttonsShown = !tile, docked = true) }
++                        Box(Modifier.onSizeChanged { dockH = it.height }) { TripCard(engine, actions, alertAlone = alertAlone, fill = false, oneLine = true, buttonsShown = !tile && !dial, docked = true) }
+                     }
+                 }
+                 if (guiding && carTripAt != "auto" && !tripDocked && !tripCol) Box(
+                     Modifier.align(if (carTripAt == "centre") Alignment.BottomCenter else Alignment.BottomEnd)
+                         .padding(bottom = bottom, end = if (carTripAt == "right") speedEnd else 0.dp)
+-                ) { CompositionLocalProvider(LocalDensity provides Density(dens.density * cardScale, dens.fontScale)) { TripCard(engine, actions, alertAlone = alertAlone, fill = false, oneLine = small, buttonsShown = !tile, bar = !slim) } }
++                ) { CompositionLocalProvider(LocalDensity provides Density(dens.density * cardScale, dens.fontScale)) { TripCard(engine, actions, alertAlone = alertAlone, fill = false, oneLine = small, buttonsShown = !tile && !dial, bar = !slim) } }
+                 // (in the top corner it makes way for Android Auto's buttons, and for the routes box, which opens there)
+                 if (!carSpeedLeft && !speedUnderTurn && !(speedCorner && (stripShown || engine.altListOpen))) BoxWithConstraints(speedMod.onSizeChanged { speedW = if (speedTopRight || speedCorner) 0 else it.width }) {
+                     val availableFit = minOf(1f, (maxWidth.value / 220f).coerceAtLeast(0.25f), (maxHeight.value / 150f).coerceAtLeast(0.25f))
+@@ -1014,6 +1017,8 @@ private fun FasterCard(engine: NavEngine, modifier: Modifier) {
+             Text(L.t("Faster route found"), color = c.text, fontSize = 18.sp, fontWeight = FontWeight.Bold, maxLines = 1, overflow = TextOverflow.Ellipsis)
+             Text(L.t("Saves about {0} min", fr.savedMin), color = Good, fontSize = 14.sp, fontWeight = FontWeight.Medium, maxLines = 1)
+         }
++        // (a rotary knob has Switch and Keep in Android Auto's own row)
++        if (com.headunit.launcher.car.dialOnly(engine.prefs)) return@Row
+         Box(Modifier.carTap("faster-yes") { engine.acceptFaster() }) { ImmPill(L.t("Switch"), {}, filled = true) }
+         Box(Modifier.carTap("faster-no") { engine.dismissFaster() }) { ImmPill(L.t("Keep"), {}) }
+     }
+diff --git a/app/src/main/kotlin/com/headunit/launcher/ui/DockUi.kt b/app/src/main/kotlin/com/headunit/launcher/ui/DockUi.kt
+index 112bb9a..29f71c8 100644
+--- a/app/src/main/kotlin/com/headunit/launcher/ui/DockUi.kt
++++ b/app/src/main/kotlin/com/headunit/launcher/ui/DockUi.kt
+@@ -381,7 +381,8 @@ internal fun DockAlertStrip(engine: NavEngine, car: Boolean = false, hide: Boole
+                 }
+                 if ((a.kind == "camera" || a.kind == "mycam") && !car) Box(Modifier.padding(start = 10.dp)) { AlertDist(engine, ink) }
+             }
+-            if (a.voteId.isNotBlank()) Box(Modifier.fillMaxWidth().background(Color(0xFF121922))) { VoteButtons(a.voteId, car) { id, still -> engine.voteShared(id, still) } }
++            // (a rotary knob: Still there and Gone are in Android Auto's own row)
++            if (a.voteId.isNotBlank() && !(car && com.headunit.launcher.car.dialOnly(engine.prefs))) Box(Modifier.fillMaxWidth().background(Color(0xFF121922))) { VoteButtons(a.voteId, car) { id, still -> engine.voteShared(id, still) } }
+         }
+     }
+ }
+diff --git a/app/src/main/kotlin/com/headunit/launcher/ui/NavPage.kt b/app/src/main/kotlin/com/headunit/launcher/ui/NavPage.kt
+index f5cdb50..f6ca115 100644
+--- a/app/src/main/kotlin/com/headunit/launcher/ui/NavPage.kt
++++ b/app/src/main/kotlin/com/headunit/launcher/ui/NavPage.kt
+@@ -677,7 +677,8 @@ internal fun ArrivalCard(engine: NavEngine, a: ArrivalInfo, modifier: Modifier =
+                     modifier = Modifier.padding(start = 6.dp))
+             }
+         }
+-        Row(horizontalArrangement = Arrangement.spacedBy(10.dp)) {
++        // (a car with only a rotary knob has Done and Route back in Android Auto's own row)
++        if (!(car && com.headunit.launcher.car.dialOnly(engine.prefs))) Row(horizontalArrangement = Arrangement.spacedBy(10.dp)) {
+             a.place?.let { p ->
+                 var fav by remember { mutableStateOf(engine.places.isFavourite(p)) }
+                 Pill(if (fav) L.t("Saved") else L.t("Save place"), fav, { fav = engine.places.toggleFavourite(p) },
+diff --git a/app/src/main/kotlin/com/headunit/launcher/ui/TurnExtras.kt b/app/src/main/kotlin/com/headunit/launcher/ui/TurnExtras.kt
+index 22620f0..629eec5 100644
+--- a/app/src/main/kotlin/com/headunit/launcher/ui/TurnExtras.kt
++++ b/app/src/main/kotlin/com/headunit/launcher/ui/TurnExtras.kt
+@@ -209,7 +209,8 @@ internal fun FasterStrip(engine: NavEngine, modifier: Modifier = Modifier, edge:
+             Text(L.t("Faster route found"), color = c.text, fontSize = 16.sp, fontWeight = FontWeight.Bold, maxLines = 1, overflow = TextOverflow.Ellipsis, modifier = Modifier.weight(1f))
+             Text("−" + Geo.fmtDur(fr.savedMin * 60.0), color = Good, fontSize = if (readable) legible(17f) else 17.sp, fontWeight = FontWeight.Bold, maxLines = 1, softWrap = false)
+         }
+-        Row(Modifier.fillMaxWidth(), horizontalArrangement = Arrangement.spacedBy(10.dp)) {
++        // (a car with only a rotary knob has Switch and Keep in Android Auto's own row)
++        if (!(engine.isCar && com.headunit.launcher.car.dialOnly(engine.prefs))) Row(Modifier.fillMaxWidth(), horizontalArrangement = Arrangement.spacedBy(10.dp)) {
+             StripButton(engine, "faster-yes", L.t("Switch"), true, Modifier.weight(1f)) { engine.acceptFaster() }
+             StripButton(engine, "faster-no", L.t("Keep"), false, Modifier.weight(1f)) { engine.dismissFaster() }
+         }
+diff --git a/app/src/main/res/drawable/ic_car_cart.xml b/app/src/main/res/drawable/ic_car_cart.xml
+new file mode 100644
+index 0000000..0b55c5f
+--- /dev/null
++++ b/app/src/main/res/drawable/ic_car_cart.xml
+@@ -0,0 +1,4 @@
++<?xml version="1.0" encoding="utf-8"?>
++<vector xmlns:android="http://schemas.android.com/apk/res/android" android:width="24dp" android:height="24dp" android:viewportWidth="24" android:viewportHeight="24">
++    <path android:fillColor="#FFFFFFFF" android:pathData="M7,18c-1.1,0 -1.99,0.9 -1.99,2S5.9,22 7,22s2,-0.9 2,-2 -0.9,-2 -2,-2zM1,2v2h2l3.6,7.59 -1.35,2.45c-0.16,0.28 -0.25,0.61 -0.25,0.96 0,1.1 0.9,2 2,2h12v-2H7.42c-0.14,0 -0.25,-0.11 -0.25,-0.25l0.03,-0.12 0.9,-1.63h7.45c0.75,0 1.41,-0.41 1.75,-1.03l3.58,-6.49c0.08,-0.14 0.12,-0.31 0.12,-0.48 0,-0.55 -0.45,-1 -1,-1H5.21l-0.94,-2H1zM17,18c-1.1,0 -1.99,0.9 -1.99,2s0.89,2 1.99,2 2,-0.9 2,-2 -0.9,-2 -2,-2z" />
++</vector>
+diff --git a/app/src/test/kotlin/com/headunit/launcher/KnobListTest.kt b/app/src/test/kotlin/com/headunit/launcher/KnobListTest.kt
+new file mode 100644
+index 0000000..fcf4b72
+--- /dev/null
++++ b/app/src/test/kotlin/com/headunit/launcher/KnobListTest.kt
+@@ -0,0 +1,25 @@
++package com.headunit.launcher
++
++import com.headunit.launcher.car.pageOf
++import com.headunit.launcher.car.stopMoved
++import org.junit.Assert.assertEquals
++import org.junit.Test
++
++/** The car's lists of recent and favourite places, in cars that allow only a few rows. */
++class KnobListTest {
++    @Test fun everythingOnOnePageWhenItFits() = assertEquals((1..6).toList() to 0, pageOf((1..6).toList(), 0, 6))
++    @Test fun theLastRowOpensTheNextPage() {
++        val all = (1..11).toList()
++        assertEquals((1..5).toList() to 6, pageOf(all, 0, 6))
++        assertEquals((6..11).toList() to 0, pageOf(all, 1, 6))
++    }
++    @Test fun nothingSaved() = assertEquals(emptyList<Int>() to 0, pageOf(emptyList<Int>(), 0, 6))
++    @Test fun stopsMoveAndComeOff() {
++        val s = listOf("a", "b", "c")
++        assertEquals(listOf("b", "a", "c"), stopMoved(s, 1, -1))
++        assertEquals(listOf("a", "c", "b"), stopMoved(s, 1, 1))
++        assertEquals(listOf("a", "c"), stopMoved(s, 1, null))
++        assertEquals(s, stopMoved(s, 0, -1))
++        assertEquals(s, stopMoved(s, 5, null))
++    }
++}
