@@ -184,15 +184,20 @@ jobs:
       - uses: actions/cache@v4
         with:
           path: ~/.android/debug.keystore
-          key: knob-debug-key
+          key: knob-debug-key-2
       - uses: gradle/actions/setup-gradle@v5
         with:
           gradle-version: 8.14.4
       # Versions go up by ten for each run, which leaves room for the starter just below the published one: installed by hand, it
       # finds the published one as an update and installs it with the app's own updater
       - name: Test and build
+        env:
+          GH_TOKEN: ${{ github.token }}
+          GH_REPO: ${{ github.repository }}
         run: |
           set -euo pipefail
+          # (where the kept key above is, or where a first one is made)
+          export ANDROID_USER_HOME="$HOME/.android"
           mkdir -p "$RUNNER_TEMP/out"
           N=$(( GITHUB_RUN_NUMBER * 10 ))
           if [ "${{ inputs.starter }}" = "true" ]; then
@@ -208,6 +213,14 @@ jobs:
           TOOLS=$(ls -d "$ANDROID_HOME"/build-tools/* | sort -V | tail -1)
           for f in *.apk; do echo "== $f"; "$TOOLS/aapt2" dump badging "$f" | grep -E "^package|^application-label:"; "$TOOLS/apksigner" verify --print-certs "$f" | grep "SHA-256"; done
           cat version.json; ls -l
+          # An APK signed with another key can't be installed over the published one, so the app is never offered one: the kept key
+          # is gone if nothing was built for a while. A run with "starter" ticked starts again with the new key
+          if [ "${{ inputs.starter }}" != "true" ]; then
+            mkdir -p ../old && gh release download app --pattern HorizonNavDev-knob.apk --dir ../old --clobber
+            cert() { "$TOOLS/apksigner" verify --print-certs "$1" | grep "SHA-256"; }
+            [ "$(cert HorizonNavDev-knob.apk)" = "$(cert ../old/HorizonNavDev-knob.apk)" ] || { echo "::error::The signing key has changed. Back up in the app, run this again with starter ticked, uninstall the app and install HorizonNavDev-start.apk"; exit 1; }
+            echo "same signing key as the published app"
+          fi
       - name: Publish
         env:
           GH_TOKEN: ${{ github.token }}
