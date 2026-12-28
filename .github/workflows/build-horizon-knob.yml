@@ -11,6 +11,10 @@ on:
         description: "Also build the APK to install by hand the first time"
         type: boolean
         default: false
+      tested:
+        description: "Build on the source version named in base.txt, not the developer's latest"
+        type: boolean
+        default: false
   schedule:
     - cron: "23 3 * * 0"
     - cron: "23 3 * * 3"
@@ -42,6 +46,10 @@ jobs:
         id: new
         run: |
           set -euo pipefail
+          if [ "${{ inputs.tested }}" = "true" ]; then
+            git -C src fetch -q --depth 1 origin "$(cat mine/base.txt)"
+            git -C src checkout -q FETCH_HEAD
+          fi
           SRC=$(git -C src rev-parse HEAD)
           echo "$SRC $(sha256sum mine/knob.patch | cut -d' ' -f1)" > "$RUNNER_TEMP/source.txt"
           cat "$RUNNER_TEMP/source.txt"
