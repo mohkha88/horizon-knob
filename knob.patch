@@ -12,6 +12,44 @@ index 86bcb99..fdf963e 100644
          }
          release {
              isMinifyEnabled = true
+diff --git a/app/src/main/kotlin/com/headunit/launcher/FuelUse.kt b/app/src/main/kotlin/com/headunit/launcher/FuelUse.kt
+new file mode 100644
+index 0000000..1777adb
+--- /dev/null
++++ b/app/src/main/kotlin/com/headunit/launcher/FuelUse.kt
+@@ -0,0 +1,32 @@
++package com.headunit.launcher
++
++/**
++ * Fuel used by a petrol or diesel car with two economy figures, one for town and one for motorway (miles per gallon, Settings › Fuel).
++ * Which applies goes by the average speed, stops included: town up to about 20 mph, motorway from about 50, in between a mix.
++ */
++internal object FuelUse {
++    const val TOWN_MPG = "25"
++    const val MOTORWAY_MPG = "50"
++    private const val MPH = 0.44704
++
++    fun mpgAt(avgMs: Double, town: Double, motorway: Double): Double =
++        town + (motorway - town) * ((avgMs / MPH - 20.0) / 30.0).coerceIn(0.0, 1.0)
++
++    fun litres(metres: Double, mpg: Double): Double = metres / 1609.344 / mpg * 4.54609
++}
++
++/** Adds up the fuel as you drive, by the average speed of about the last minute: slowing for a junction isn't town driving. */
++internal class FuelMeter {
++    var litres = 0.0; private set
++    private var avg = -1.0
++    private var at = 0L
++
++    /** A new position [now] (ms): the [speed] (m/s), and the [metres] driven since the last one. */
++    fun moved(now: Long, speed: Double, metres: Double, town: Double, motorway: Double) {
++        val dt = (now - at) / 1000.0
++        // (after a gap, the engine off or no GPS, it starts again from the speed now)
++        avg = if (avg < 0 || at == 0L || dt !in 0.0..120.0) speed else avg + (speed - avg) * (1 - Math.exp(-dt / 60.0))
++        at = now
++        if (metres > 0.0) litres += FuelUse.litres(metres, FuelUse.mpgAt(avg, town, motorway))
++    }
++}
 diff --git a/app/src/main/kotlin/com/headunit/launcher/HaLink.kt b/app/src/main/kotlin/com/headunit/launcher/HaLink.kt
 new file mode 100644
 index 0000000..1398449
@@ -245,7 +283,7 @@ index 0000000..1398449
 +    companion object { const val STOPPED_MS = 120_000L }
 +}
 diff --git a/app/src/main/kotlin/com/headunit/launcher/NavEngine.kt b/app/src/main/kotlin/com/headunit/launcher/NavEngine.kt
-index fd82893..7974d77 100644
+index fd82893..e9d8ce1 100644
 --- a/app/src/main/kotlin/com/headunit/launcher/NavEngine.kt
 +++ b/app/src/main/kotlin/com/headunit/launcher/NavEngine.kt
 @@ -622,6 +622,15 @@ class NavEngine(private val ctx: Context, val prefs: Prefs, val map: MapBinding)
@@ -272,15 +310,48 @@ index fd82893..7974d77 100644
          RouteSync.unregister(this)
          stopLocation(); simJob?.cancel(); tts?.shutdown(); try { clearVia() } catch (e: Exception) { }
          // everything this engine had running (its timers and lookups) stops with it: the car screen makes a new
-@@ -1891,10 +1901,97 @@ class NavEngine(private val ctx: Context, val prefs: Prefs, val map: MapBinding)
+@@ -1670,10 +1680,13 @@ class NavEngine(private val ctx: Context, val prefs: Prefs, val map: MapBinding)
+         // Keep collecting genuine GPS while the demo owns the displayed position. Do not feed it
+         // through onPosition(), which would compete with the simulated vehicle.
+         if (simMode != 0) return
++        var went = 0.0
+         if (prev != null && speed > 0.8) {
+             val d = Geo.dist(prev, cur)
+-            if (d in 3.0..200.0) { tripDist += d; tripMoving += 1.0 }
++            // (added only when the point it's measured from moves on, over 6 m: slower than that, the same metres were counted twice)
++            if (d in 3.0..200.0) { if (d > 6.0) { tripDist += d; went = d }; tripMoving += 1.0 }
+         }
++        twoMpg()?.let { (t, m) -> fuelMeter.moved(now, speed, went, t, m) }
+         if (speed > tripMax) tripMax = speed
+         try { evLearnTick(l, cur, speed, now) } catch (e: Exception) { }
+         val firstFix = fix == null
+@@ -1889,12 +1902,114 @@ class NavEngine(private val ctx: Context, val prefs: Prefs, val map: MapBinding)
+     /** Switched on, and the economy and price set (Settings › Fuel), so there's something to work it out from. */
+     fun liveFuelOn(): Boolean = prefs.b(PreferenceKeys.LIVE_FUEL, false) && fuelCostOf(1000.0) != null
      /** The fuel (or charging) for [metres] of driving, from the economy and pump price in Settings, or null if they're not set. */
-     fun fuelCostOf(metres: Double): Double? {
+-    fun fuelCostOf(metres: Double): Double? {
++    fun fuelCostOf(metres: Double, secs: Double = 0.0): Double? {
          val ev = prefs.s(PreferenceKeys.FUEL_TYPE, "E10") == "EV"
 -        val mpg = prefs.s(if (ev) "evmpk" else "fuelmpg", "").toDoubleOrNull()?.takeIf { it > 0 } ?: return null
-+        val mpg = (if (ev) null else carMpg()) ?: prefs.s(if (ev) "evmpk" else "fuelmpg", "").toDoubleOrNull()?.takeIf { it > 0 } ?: return null
++        val mpg = (if (ev) null else carMpg()) ?: twoMpg()?.let { (t, m) -> if (secs > 0) FuelUse.mpgAt(metres / secs, t, m) else (t + m) / 2 } ?: prefs.s(if (ev) "evmpk" else "fuelmpg", "").toDoubleOrNull()?.takeIf { it > 0 } ?: return null
          val ppl = com.headunit.launcher.ui.pricePence(prefs.s(if (ev) "evppk" else "fuelppl", ""), ev, prefs) ?: return null
          return if (ev) metres / 1609.344 / mpg * ppl / 100.0 else metres / 1609.344 / mpg * 4.54609 * ppl / 100.0
      }
++    /** The two economy figures (town, motorway), or null with one figure for everything, or an electric car. */
++    fun twoMpg(): Pair<Double, Double>? {
++        if (!prefs.b(PreferenceKeys.MPG_TWO, true) || prefs.s(PreferenceKeys.FUEL_TYPE, "E10") == "EV") return null
++        val t = prefs.s(PreferenceKeys.MPG_TOWN, FuelUse.TOWN_MPG).toDoubleOrNull()?.takeIf { it > 0 } ?: return null
++        val m = prefs.s(PreferenceKeys.MPG_MOTORWAY, FuelUse.MOTORWAY_MPG).toDoubleOrNull()?.takeIf { it > 0 } ?: return null
++        return t to m
++    }
++    private val fuelMeter = FuelMeter()
++    private var navStartFuel = 0.0
++    /** The fuel this trip has cost so far: by how it was driven with two figures, by the distance with one. */
++    fun drivenCost(): Double? {
++        if (carMpg() != null || twoMpg() == null) return fuelCostOf(drivenThisRoute)
++        val ppl = com.headunit.launcher.ui.pricePence(prefs.s("fuelppl", ""), false, prefs) ?: return null
++        return if (navStartMs > 0) max(0.0, fuelMeter.litres - navStartFuel) * ppl / 100.0 else 0.0
++    }
 +    /** The economy last worked out from the car's own figures, when it shares them and that's switched on. */
 +    fun carMpg(): Double? = if (!prefs.b(PreferenceKeys.CAR_MPG_ON, true) || !prefs.b(PreferenceKeys.CAR_DATA, true)) null
 +        else prefs.s(PreferenceKeys.CAR_MPG, "").toDoubleOrNull()?.takeIf { it > 0 }
@@ -349,7 +420,7 @@ index fd82893..7974d77 100644
 +        val name = if (to == null) null else if (at(home)) "Home" else if (at(work)) "Work"
 +            else places.customs().firstOrNull { at(it.place) }?.label ?: places.favourites().firstOrNull { at(it) }?.name ?: "Somewhere else"
 +        val e = eta
-+        val cost = if (!prefs.b(PreferenceKeys.LIVE_FUEL, false)) null else if (on) fuelCostOf(drivenThisRoute) else a?.fuelCost
++        val cost = if (!prefs.b(PreferenceKeys.LIVE_FUEL, false)) null else if (on) drivenCost() else a?.fuelCost
 +        return HaTrip(onTrip = on, arrived = !on && to != null, carConnected = isCar || RouteSync.carConnected(), destination = name, headingHome = on && at(home),
 +            arriveAtMs = if (on && e != null) System.currentTimeMillis() + (e.secs * 1000).toLong() else 0L, secsLeft = e?.secs ?: 0.0, metresLeft = e?.dist ?: 0.0,
 +            delayMin = e?.delayMin ?: 0, stopsLeft = via.size, tripCost = cost,
@@ -371,7 +442,16 @@ index fd82893..7974d77 100644
      /** How far you've really driven since this route started (by GPS, not the route's length). */
      val drivenThisRoute: Double get() = if (navStartMs > 0) max(0.0, tripDist - navStartDist) else 0.0
  
-@@ -7139,8 +7236,9 @@ class NavEngine(private val ctx: Context, val prefs: Prefs, val map: MapBinding)
+@@ -3950,7 +4065,7 @@ class NavEngine(private val ctx: Context, val prefs: Prefs, val map: MapBinding)
+         // the other screen (phone or car) follows onto the same trip
+         dest?.let { d -> try { RouteSync.started(this, d, via) } catch (e: Exception) { } }
+         said.clear(); lastIdx = 0; initialRouteSnapPending = true; zoomOffset = 0.0
+-        navStartMs = System.currentTimeMillis(); navStartDist = tripDist
++        navStartMs = System.currentTimeMillis(); navStartDist = tripDist; navStartFuel = fuelMeter.litres
+         try { startDriven() } catch (e: Exception) { }
+         lastFasterCheck = System.currentTimeMillis(); faster = null; lastTrafficAt = 0L
+         dest?.let { d -> prefs.put(PreferenceKeys.RESUME, org.json.JSONObject().put("n", d.name).put("s", d.sub).put("la", d.pos.lat).put("lo", d.pos.lon).put("t", System.currentTimeMillis()).toString()) }
+@@ -7139,8 +7254,9 @@ class NavEngine(private val ctx: Context, val prefs: Prefs, val map: MapBinding)
          val min = ((sec - r.created) / 60L).toInt().coerceAtLeast(0)
          val ago = when { min < 1 -> L.t("just now"); min < 60 -> L.t("{0} min ago", min); else -> L.t("{0} h ago", min / 60) }
          val from = if (r.source == "user") L.t("From another driver · {0}", ago) else ago
@@ -383,7 +463,16 @@ index fd82893..7974d77 100644
              voteId = if (r.id in sharedVoted) "" else r.id, sub = from)
          speak(text, true)
      }
-@@ -8543,7 +8641,8 @@ class NavEngine(private val ctx: Context, val prefs: Prefs, val map: MapBinding)
+@@ -8530,7 +8646,7 @@ class NavEngine(private val ctx: Context, val prefs: Prefs, val map: MapBinding)
+                 val secsT = (System.currentTimeMillis() - navStartMs) / 1000.0
+                 val dd = max(0.0, tripDist - navStartDist)
+                 val sideA = try { arrivalSide(r, r.steps.lastOrNull()?.maneuver ?: "") } catch (e: Exception) { "" }
+-                val a = ArrivalInfo(dest, dest?.name ?: "Destination", dd, secsT, if (secsT > 0) dd / secsT else 0.0, sideA, if (liveFuelOn()) fuelCostOf(dd) else null)
++                val a = ArrivalInfo(dest, dest?.name ?: "Destination", dd, secsT, if (secsT > 0) dd / secsT else 0.0, sideA, if (liveFuelOn()) drivenCost() else null)
+                 try { finishDriven(dest?.name ?: L.t("Destination")) } catch (e: Exception) { }
+                 // how long it really took, for next time ([JourneyTimes]; offline routes, real drives only)
+                 val tf = tripFrom; val td = dest?.pos
+@@ -8543,7 +8659,8 @@ class NavEngine(private val ctx: Context, val prefs: Prefs, val map: MapBinding)
                  evPieceEnd()
                  navStartMs = 0L
                  arrivalMoment(a)
@@ -393,7 +482,7 @@ index fd82893..7974d77 100644
              }
              arriveFlash = true
              scope.launch { delay(7000); arriveFlash = false }
-@@ -10639,10 +10738,22 @@ object CarDiag {
+@@ -10639,10 +10756,22 @@ object CarDiag {
      @Volatile var gps = ""
  }
  
@@ -417,10 +506,10 @@ index fd82893..7974d77 100644
      const val CAR_SPEED = "com.google.android.gms.permission.CAR_SPEED"
      const val CAR_FUEL = "com.google.android.gms.permission.CAR_FUEL"
 diff --git a/app/src/main/kotlin/com/headunit/launcher/Prefs.kt b/app/src/main/kotlin/com/headunit/launcher/Prefs.kt
-index b1860f8..3ffed33 100644
+index b1860f8..f4c5c43 100644
 --- a/app/src/main/kotlin/com/headunit/launcher/Prefs.kt
 +++ b/app/src/main/kotlin/com/headunit/launcher/Prefs.kt
-@@ -270,6 +270,19 @@ internal object PreferenceKeys {
+@@ -270,6 +270,23 @@ internal object PreferenceKeys {
      const val FORCESETUP = "forcesetup"
      const val FUELMPG = "fuelmpg"
      const val FUELPPL = "fuelppl"
@@ -429,6 +518,10 @@ index b1860f8..3ffed33 100644
 +    const val FUEL_LAST_FILL = "fuellastfill"
 +    const val FUEL_LEFT_AT = "fuelleftat"
 +    const val FUEL_STOP_NOTE = "fuelstopnote"
++    /** Two economy figures instead of one: for town and for motorway (miles per gallon). */
++    const val MPG_TWO = "mpgtwo"
++    const val MPG_TOWN = "mpgtown"
++    const val MPG_MOTORWAY = "mpgmotorway"
 +    /** Economy from the car's own fuel level and range, the tank it's worked out with (litres), and what the car last shared. */
 +    const val CAR_MPG_ON = "carmpgon"
 +    const val CAR_MPG = "carmpg"
@@ -440,7 +533,7 @@ index b1860f8..3ffed33 100644
      /** The fuel (or charging) the trip has really cost so far, on the trip card, and its total when you arrive (ZarulOfficial #316). */
      const val LIVE_FUEL = "livefuel"
      const val FURNITURE3D = "furniture3d"
-@@ -624,7 +637,7 @@ class Prefs(ctx: Context) {
+@@ -624,7 +641,7 @@ class Prefs(ctx: Context) {
          /** Kept in the small, often-written file (see spOften). */
          val OFTEN_KEYS = setOf(PreferenceKeys.RESUME)
          /** The API keys: only in a backup when asked for (and an old Mapbox token, which an old backup can bring back). */
@@ -918,7 +1011,7 @@ index a3d5d0b..621a6ed 100644
          if (e != null && e.driving()) rows += Row.Builder().setTitle(L.t("Add a stop"))
              .addText(if (e.via.isEmpty()) L.t("Search for a place on the way") else e.via.joinToString(" › ") { it.name })
 diff --git a/app/src/main/kotlin/com/headunit/launcher/ui/CarOverlay.kt b/app/src/main/kotlin/com/headunit/launcher/ui/CarOverlay.kt
-index dc05f4a..26ffaa6 100644
+index dc05f4a..d415fde 100644
 --- a/app/src/main/kotlin/com/headunit/launcher/ui/CarOverlay.kt
 +++ b/app/src/main/kotlin/com/headunit/launcher/ui/CarOverlay.kt
 @@ -517,7 +517,9 @@ private fun CarScreenBody(engine: NavEngine, a: android.graphics.Rect?, actions:
@@ -1009,6 +1102,20 @@ index dc05f4a..26ffaa6 100644
          Box(Modifier.carTap("faster-yes") { engine.acceptFaster() }) { ImmPill(L.t("Switch"), {}, filled = true) }
          Box(Modifier.carTap("faster-no") { engine.dismissFaster() }) { ImmPill(L.t("Keep"), {}) }
      }
+@@ -1337,10 +1342,11 @@ private fun CarRoutePreview(engine: NavEngine, side: Boolean = false) {
+     val mpg = engine.prefs.s(if (ev) "evmpk" else "fuelmpg", "").toDoubleOrNull()?.takeIf { it > 0 }
+     val ppl = pricePence(engine.prefs.s(if (ev) "evppk" else "fuelppl", ""), ev, engine.prefs)
+     val cost: @Composable (com.headunit.launcher.Route) -> Unit = { r ->
+-        if (mpg != null && ppl != null && !carDrivingOnly) Row(verticalAlignment = Alignment.CenterVertically, modifier = Modifier.padding(top = 2.dp)) {
++        val two = if (!ev && engine.twoMpg() != null) engine.fuelCostOf(r.len, r.time) else null
++        if ((two != null || mpg != null) && ppl != null && !carDrivingOnly) Row(verticalAlignment = Alignment.CenterVertically, modifier = Modifier.padding(top = 2.dp)) {
+             androidx.compose.material3.Icon(if (ev) androidx.compose.material.icons.Icons.Rounded.EvStation else androidx.compose.material.icons.Icons.Rounded.LocalGasStation, null, tint = c.sub, modifier = Modifier.size(13.dp))
+             Text((if (ev) L.t("Charging about ") else L.t("Fuel about ")) + formatMoney(engine.prefs, 
+-                if (ev) r.len / 1609.344 / mpg * ppl / 100.0 else r.len / 1609.344 / mpg * 4.54609 * ppl / 100.0),
++                two ?: (r.len / 1609.344 / (mpg ?: 1.0) * (if (ev) 1.0 else 4.54609) * ppl / 100.0)),
+                 color = c.text.copy(alpha = 0.8f), fontSize = 13.sp, maxLines = 1, overflow = TextOverflow.Ellipsis, modifier = Modifier.padding(start = 4.dp))
+         }
+     }
 diff --git a/app/src/main/kotlin/com/headunit/launcher/ui/DockUi.kt b/app/src/main/kotlin/com/headunit/launcher/ui/DockUi.kt
 index 112bb9a..29f71c8 100644
 --- a/app/src/main/kotlin/com/headunit/launcher/ui/DockUi.kt
@@ -1024,10 +1131,20 @@ index 112bb9a..29f71c8 100644
      }
  }
 diff --git a/app/src/main/kotlin/com/headunit/launcher/ui/NavPage.kt b/app/src/main/kotlin/com/headunit/launcher/ui/NavPage.kt
-index f5cdb50..f6ca115 100644
+index f5cdb50..5c4f2a4 100644
 --- a/app/src/main/kotlin/com/headunit/launcher/ui/NavPage.kt
 +++ b/app/src/main/kotlin/com/headunit/launcher/ui/NavPage.kt
-@@ -677,7 +677,8 @@ internal fun ArrivalCard(engine: NavEngine, a: ArrivalInfo, modifier: Modifier =
+@@ -214,7 +214,8 @@ internal fun BoxScope.RoutePreview(engine: NavEngine) {
+     val ev = engine.prefs.s(PreferenceKeys.FUEL_TYPE, "E10") == "EV"
+     val mpg = engine.prefs.s(if (ev) "evmpk" else "fuelmpg", "").toDoubleOrNull()?.takeIf { it > 0 }
+     val ppl = pricePence(engine.prefs.s(if (ev) "evppk" else "fuelppl", ""), ev, engine.prefs)
+-    val costText = if (mpg != null && ppl != null && selRoute != null)
++    val costText = if (!ev && ppl != null && selRoute != null && engine.twoMpg() != null) engine.fuelCostOf(selRoute.len, selRoute.time)?.let { L.t("Fuel about ") + formatMoney(engine.prefs, it) }
++        else if (mpg != null && ppl != null && selRoute != null)
+         (if (ev) L.t("Charging about ") else L.t("Fuel about ")) + formatMoney(engine.prefs, 
+             if (ev) selRoute.len / 1609.344 / mpg * ppl / 100.0 else selRoute.len / 1609.344 / mpg * 4.54609 * ppl / 100.0) else null
+     if (driving) ZonesRow(engine)
+@@ -677,7 +678,8 @@ internal fun ArrivalCard(engine: NavEngine, a: ArrivalInfo, modifier: Modifier =
                      modifier = Modifier.padding(start = 6.dp))
              }
          }
@@ -1037,21 +1154,33 @@ index f5cdb50..f6ca115 100644
              a.place?.let { p ->
                  var fav by remember { mutableStateOf(engine.places.isFavourite(p)) }
                  Pill(if (fav) L.t("Saved") else L.t("Save place"), fav, { fav = engine.places.toggleFavourite(p) },
+@@ -1218,7 +1220,7 @@ internal fun LiveFuelLine(engine: NavEngine, modifier: Modifier = Modifier, colu
+     if (!engine.liveFuelOn()) return
+     // (to the nearest 100 m: the line doesn't need redrawing for every metre)
+     val driven = Math.round(engine.drivenThisRoute / 100.0) * 100.0
+-    val cost = engine.fuelCostOf(driven) ?: return
++    val cost = engine.drivenCost() ?: return
+     val c = LocalVw.current
+     val ev = engine.prefs.s(PreferenceKeys.FUEL_TYPE, "E10") == "EV"
+     val costText = L.t("{0} so far", formatMoney(engine.prefs, cost))
 diff --git a/app/src/main/kotlin/com/headunit/launcher/ui/SettingsIndex.kt b/app/src/main/kotlin/com/headunit/launcher/ui/SettingsIndex.kt
-index ce23c75..0d89873 100644
+index ce23c75..a3c8645 100644
 --- a/app/src/main/kotlin/com/headunit/launcher/ui/SettingsIndex.kt
 +++ b/app/src/main/kotlin/com/headunit/launcher/ui/SettingsIndex.kt
-@@ -314,6 +314,9 @@ private val allSettingsIndex = listOf(
+@@ -314,6 +314,12 @@ private val allSettingsIndex = listOf(
      SettingRef("Efficiency (km per kWh)", "Your usual mixed driving in mild weather.", "Your electric car", 11),
      SettingRef("Fuel economy (miles per gallon)", "", "Fuel cost on the route options", 11),
      SettingRef("Fuel use (litres per 100 km)", "", "Fuel cost on the route options", 11),
++    SettingRef("Use two figures", "Fuel economy for town and motorway", "Town and motorway economy", 11),
++    SettingRef("Town (miles per gallon)", "", "Town and motorway economy", 11),
++    SettingRef("Motorway (miles per gallon)", "", "Town and motorway economy", 11),
 +    SettingRef("Set the price when I fill up", "The pump price of the station you stopped at", "Price from your last fill-up", 11),
 +    SettingRef("Use the car's own economy", "Miles per gallon from the car's fuel level and range", "Economy from your car", 11),
 +    SettingRef("Fuel tank size (litres)", "", "Economy from your car", 11),
      SettingRef("Live fuel cost", "What the trip has cost so far, and the total when you arrive", "Live fuel cost", 11),
      SettingRef("Forget what it learned", "", "What your car has learned", 11),
      SettingRef("Update automatically", "Offline map data and town names update by themselves, on Wi-Fi or mobile data", "Downloaded areas", 12),
-@@ -362,6 +365,7 @@ private val allSettingsIndex = listOf(
+@@ -362,6 +368,7 @@ private val allSettingsIndex = listOf(
      SettingRef("Map test screen", "", "Map test screen", 15),
      SettingRef("Search results", "", "Search", 16),
      SettingRef("Search as I type", "Shows results while you type.", "Search", 16),
@@ -1060,14 +1189,19 @@ index ce23c75..0d89873 100644
      SettingRef("API key", "Needed for online routes, accurate address search, live traffic and sharp satellite", "Map accounts", 16),
      SettingRef("Feedback or a problem", "Send a bug report or an idea, with the app version and your unit", "Feedback", 17),
 diff --git a/app/src/main/kotlin/com/headunit/launcher/ui/SettingsScreen.kt b/app/src/main/kotlin/com/headunit/launcher/ui/SettingsScreen.kt
-index da3319b..e98cdc0 100644
+index da3319b..3dd7cb1 100644
 --- a/app/src/main/kotlin/com/headunit/launcher/ui/SettingsScreen.kt
 +++ b/app/src/main/kotlin/com/headunit/launcher/ui/SettingsScreen.kt
-@@ -1471,6 +1471,23 @@ private fun FuelSection(prefs: Prefs, engine: NavEngine) {
+@@ -1471,6 +1471,28 @@ private fun FuelSection(prefs: Prefs, engine: NavEngine) {
          val sym = try { cur.getSymbol(java.util.Locale.getDefault()) } catch (e: Exception) { cur.currencyCode }
          SFieldItem(if (!small) L.t("Fuel price per litre ({0})", sym) else if (mi) L.t("Fuel price (pence per litre)") else L.t("Fuel price (cents per litre)"), prefs.s(PreferenceKeys.FUELPPL, ""), placeholder = if (small) L.t("e.g. 139.9") else "", number = true) { s -> prefs.put(PreferenceKeys.FUELPPL, s.filter { it.isDigit() || it == '.' || it == ',' }.take(6)) }
      }
 +    if (prefs.s(PreferenceKeys.FUEL_TYPE, "E10") != "EV") {
++        SGroup(L.t("Town and motorway economy"), footer = L.t("The fuel cost goes by how fast each part of the trip was driven: town up to about 20 mph on average, motorway from about 50, and a mix in between.")) {
++            SToggle(prefs, L.t("Use two figures"), PreferenceKeys.MPG_TWO, true, L.t("Used instead of the single economy figure above"))
++            SFieldItem(L.t("Town (miles per gallon)"), prefs.s(PreferenceKeys.MPG_TOWN, com.headunit.launcher.FuelUse.TOWN_MPG), placeholder = L.t("e.g. 25"), number = true) { s -> prefs.put(PreferenceKeys.MPG_TOWN, num(s).take(5)) }
++            SFieldItem(L.t("Motorway (miles per gallon)"), prefs.s(PreferenceKeys.MPG_MOTORWAY, com.headunit.launcher.FuelUse.MOTORWAY_MPG), placeholder = L.t("e.g. 50"), number = true) { s -> prefs.put(PreferenceKeys.MPG_MOTORWAY, num(s).take(5)) }
++        }
 +        SGroup(L.t("Price from your last fill-up"), footer = if (com.headunit.launcher.FuelFinder.configured(prefs)) null else L.t("Needs your Fuel Finder details, above.")) {
 +            SToggle(prefs, L.t("Set the price when I fill up"), PreferenceKeys.FUEL_AUTO_PRICE, true, L.t("After stopping at a petrol station for a couple of minutes with Android Auto, its price for your fuel becomes the fuel price above"))
 +            val last = prefs.s(PreferenceKeys.FUEL_LAST_FILL, "")
@@ -1087,7 +1221,7 @@ index da3319b..e98cdc0 100644
      EvLearnedGroup(prefs, engine)
      // (ZarulOfficial #316)
      SGroup(L.t("Live fuel cost")) {
-@@ -1863,6 +1880,7 @@ private fun KeysSection(prefs: Prefs, engine: NavEngine) {
+@@ -1863,6 +1885,7 @@ private fun KeysSection(prefs: Prefs, engine: NavEngine) {
              if (st.isNotBlank()) SNote(st)
          }
      }
@@ -1095,7 +1229,7 @@ index da3319b..e98cdc0 100644
      // Horizon Maps on Play: the keys are the app's own (Plus) or not needed (the free OpenStreetMap version), so there's nothing to paste
      if (com.headunit.launcher.Plus.offered) {
          SGroup(L.t("Map accounts")) {
-@@ -1878,6 +1896,40 @@ private fun KeysSection(prefs: Prefs, engine: NavEngine) {
+@@ -1878,6 +1901,40 @@ private fun KeysSection(prefs: Prefs, engine: NavEngine) {
      }
  }
  
@@ -1160,6 +1294,45 @@ index 0000000..0b55c5f
 +<vector xmlns:android="http://schemas.android.com/apk/res/android" android:width="24dp" android:height="24dp" android:viewportWidth="24" android:viewportHeight="24">
 +    <path android:fillColor="#FFFFFFFF" android:pathData="M7,18c-1.1,0 -1.99,0.9 -1.99,2S5.9,22 7,22s2,-0.9 2,-2 -0.9,-2 -2,-2zM1,2v2h2l3.6,7.59 -1.35,2.45c-0.16,0.28 -0.25,0.61 -0.25,0.96 0,1.1 0.9,2 2,2h12v-2H7.42c-0.14,0 -0.25,-0.11 -0.25,-0.25l0.03,-0.12 0.9,-1.63h7.45c0.75,0 1.41,-0.41 1.75,-1.03l3.58,-6.49c0.08,-0.14 0.12,-0.31 0.12,-0.48 0,-0.55 -0.45,-1 -1,-1H5.21l-0.94,-2H1zM17,18c-1.1,0 -1.99,0.9 -1.99,2s0.89,2 1.99,2 2,-0.9 2,-2 -0.9,-2 -2,-2z" />
 +</vector>
+diff --git a/app/src/test/kotlin/com/headunit/launcher/FuelUseTest.kt b/app/src/test/kotlin/com/headunit/launcher/FuelUseTest.kt
+new file mode 100644
+index 0000000..359718f
+--- /dev/null
++++ b/app/src/test/kotlin/com/headunit/launcher/FuelUseTest.kt
+@@ -0,0 +1,33 @@
++package com.headunit.launcher
++
++import org.junit.Assert.assertEquals
++import org.junit.Assert.assertTrue
++import org.junit.Test
++
++class FuelUseTest {
++    private val mph = 0.44704
++    private fun mpgOf(m: FuelMeter, metres: Double) = metres / 1609.344 / (m.litres / 4.54609)
++
++    @Test fun economyFollowsTheAverageSpeed() {
++        assertEquals(25.0, FuelUse.mpgAt(10 * mph, 25.0, 50.0), 0.01); assertEquals(37.5, FuelUse.mpgAt(35 * mph, 25.0, 50.0), 0.01)
++        assertEquals(50.0, FuelUse.mpgAt(70 * mph, 25.0, 50.0), 0.01)
++        assertEquals(4.54609, FuelUse.litres(50 * 1609.344, 50.0), 1e-6)
++    }
++
++    @Test fun motorwayWithABriefSlowDownStaysMotorway() {
++        val m = FuelMeter(); var d = 0.0; var t = 1_000L
++        for (i in 0 until 3600) { val v = (if (i in 1800..1815) 25 else 68) * mph; m.moved(t, v, v, 25.0, 50.0); d += v; t += 1000 }
++        assertEquals(50.0, mpgOf(m, d), 0.3)
++    }
++
++    @Test fun townWithStopsIsTown() {
++        val m = FuelMeter(); var d = 0.0; var t = 1_000L
++        for (i in 0 until 1200) { val v = if (i % 60 < 30) 30 * mph else 0.0; m.moved(t, v, v, 25.0, 50.0); d += v; t += 1000 }
++        assertTrue("" + mpgOf(m, d), mpgOf(m, d) in 25.0..27.0)
++    }
++
++    @Test fun nothingIsUsedStandingStill() {
++        val m = FuelMeter(); for (i in 1..100) m.moved(i * 1000L, 0.0, 0.0, 25.0, 50.0)
++        assertEquals(0.0, m.litres, 0.0)
++    }
++}
 diff --git a/app/src/test/kotlin/com/headunit/launcher/HaLinkTest.kt b/app/src/test/kotlin/com/headunit/launcher/HaLinkTest.kt
 new file mode 100644
 index 0000000..37cae53
