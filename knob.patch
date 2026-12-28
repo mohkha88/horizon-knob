@@ -282,17 +282,57 @@ index 0000000..1398449
 +
 +    companion object { const val STOPPED_MS = 120_000L }
 +}
+diff --git a/app/src/main/kotlin/com/headunit/launcher/Http.kt b/app/src/main/kotlin/com/headunit/launcher/Http.kt
+index 250f367..13848ba 100644
+--- a/app/src/main/kotlin/com/headunit/launcher/Http.kt
++++ b/app/src/main/kotlin/com/headunit/launcher/Http.kt
+@@ -10,7 +10,7 @@ import java.io.IOException
+ object Http {
+     private val UA get() = "HorizonNav/${BuildConfig.VERSION_NAME} (Android navigation app)"
+ 
+-    class Reply(val code: Int, val body: String) { val ok: Boolean get() = code in 200..299 }
++    class Reply(val code: Int, val body: String, val next: String? = null) { val ok: Boolean get() = code in 200..299 }
+ 
+     /**
+      * Sends the request and returns the status and the reply's text, whatever the status. Throws an IOException when there is no
+@@ -28,6 +28,7 @@ object Http {
+         maxBytes: Int = 8 * 1024 * 1024,
+         what: String = "",
+         tomtomPlus: Boolean = false,
++        follow: Boolean = true,
+     ): Reply {
+         Net.check()
+         val via = if (tomtomPlus) KeyServer.tomtomVia(url) else null
+@@ -36,6 +37,8 @@ object Http {
+             c.connectTimeout = connectMs
+             c.readTimeout = readMs
+             c.requestMethod = method
++            // (not followed to another address with a key in the headers)
++            if (!follow) c.instanceFollowRedirects = false
+             c.setRequestProperty("User-Agent", UA)
+             if (via != null) c.setRequestProperty("X-Plus-Session", via.second)
+             for ((k, v) in headers) c.setRequestProperty(k, v)
+@@ -46,7 +49,7 @@ object Http {
+             }
+             val code = c.responseCode
+             val stream = if (code in 200..299) c.inputStream else c.errorStream
+-            return Reply(code, stream?.use { readCapped(it, maxBytes) }.orEmpty())
++            return Reply(code, stream?.use { readCapped(it, maxBytes) }.orEmpty(), c.getHeaderField("x-next"))
+         } catch (e: IOException) {
+             NetHealth.note(e, what)
+             throw e
 diff --git a/app/src/main/kotlin/com/headunit/launcher/NavEngine.kt b/app/src/main/kotlin/com/headunit/launcher/NavEngine.kt
-index fd82893..e9d8ce1 100644
+index fd82893..429fb17 100644
 --- a/app/src/main/kotlin/com/headunit/launcher/NavEngine.kt
 +++ b/app/src/main/kotlin/com/headunit/launcher/NavEngine.kt
-@@ -622,6 +622,15 @@ class NavEngine(private val ctx: Context, val prefs: Prefs, val map: MapBinding)
+@@ -622,6 +622,16 @@ class NavEngine(private val ctx: Context, val prefs: Prefs, val map: MapBinding)
          Overpass.fileWays = { p, hd -> LimitFiles.waysNear(ctx, p, hd) }
          // the phone and car screens share the trip (joined a moment after start, once this engine is fully set up)
          scope.launch { delay(1500); RouteSync.register(this@NavEngine) }
 +        scope.launch {
 +            delay(8000)
 +            while (true) {
++                try { tendRoadLimits() } catch (e: kotlinx.coroutines.CancellationException) { throw e } catch (e: Exception) { }
 +                try { watchFill() } catch (e: kotlinx.coroutines.CancellationException) { throw e } catch (e: Exception) { }
 +                // (with both screens on, the car's tells it: they share the trip, but not to the second)
 +                try { if (HaLink.connected(prefs) && (isCar || !RouteSync.carConnected())) HaLink.tell(prefs, haTrip()) } catch (e: Exception) { }
@@ -302,7 +342,7 @@ index fd82893..e9d8ce1 100644
          // a place sent from your phone (Settings > Places & trips): looked for shortly after starting, then every minute
          scope.launch {
              delay(6000)
-@@ -986,6 +995,7 @@ class NavEngine(private val ctx: Context, val prefs: Prefs, val map: MapBinding)
+@@ -986,6 +996,7 @@ class NavEngine(private val ctx: Context, val prefs: Prefs, val map: MapBinding)
      fun shutdown() {
          // (first: the glide runs on the screen's own refresh, not in the scope cancelled below, so it has to be told, #734)
          closed = true
@@ -310,7 +350,7 @@ index fd82893..e9d8ce1 100644
          RouteSync.unregister(this)
          stopLocation(); simJob?.cancel(); tts?.shutdown(); try { clearVia() } catch (e: Exception) { }
          // everything this engine had running (its timers and lookups) stops with it: the car screen makes a new
-@@ -1670,10 +1680,13 @@ class NavEngine(private val ctx: Context, val prefs: Prefs, val map: MapBinding)
+@@ -1670,10 +1681,13 @@ class NavEngine(private val ctx: Context, val prefs: Prefs, val map: MapBinding)
          // Keep collecting genuine GPS while the demo owns the displayed position. Do not feed it
          // through onPosition(), which would compete with the simulated vehicle.
          if (simMode != 0) return
@@ -325,7 +365,7 @@ index fd82893..e9d8ce1 100644
          if (speed > tripMax) tripMax = speed
          try { evLearnTick(l, cur, speed, now) } catch (e: Exception) { }
          val firstFix = fix == null
-@@ -1889,12 +1902,114 @@ class NavEngine(private val ctx: Context, val prefs: Prefs, val map: MapBinding)
+@@ -1889,12 +1903,157 @@ class NavEngine(private val ctx: Context, val prefs: Prefs, val map: MapBinding)
      /** Switched on, and the economy and price set (Settings › Fuel), so there's something to work it out from. */
      fun liveFuelOn(): Boolean = prefs.b(PreferenceKeys.LIVE_FUEL, false) && fuelCostOf(1000.0) != null
      /** The fuel (or charging) for [metres] of driving, from the economy and pump price in Settings, or null if they're not set. */
@@ -366,6 +406,49 @@ index fd82893..e9d8ce1 100644
 +            val t = String.format(java.util.Locale.US, "%.1f", it)
 +            if (t != prefs.s(PreferenceKeys.CAR_MPG, "")) prefs.put(PreferenceKeys.CAR_MPG, t)
 +        }
++    }
++
++    // ---- National Highways' temporary limits on the route ----
++    private var nhRoute: Route? = null
++    private var nhKey = ""
++    private var nhTemp: List<LimitSec> = emptyList()
++    private var nhLimits: List<LimitSec> = emptyList()
++    private val nhSaid = HashSet<Long>()
++    /** The route's limits with any temporary ones in force laid over them. */
++    private fun limitsOf(r: Route): List<LimitSec> = if (nhRoute === r && nhTemp.isNotEmpty() && NhRoads.on(prefs)) nhLimits else r.limits
++    private suspend fun tendRoadLimits() {
++        val r = route
++        if (r == null || previewing || walk != null || simMode != 0 || !NhRoads.on(prefs)) { if (nhRoute != null) { nhRoute = null; nhTemp = emptyList(); nhLimits = emptyList(); nhKey = "" }; return }
++        NhRoads.tick(prefs, r.pts)
++        val now = System.currentTimeMillis()
++        val k = NhRoads.freshKey(now)
++        if (nhRoute !== r || k != nhKey) {
++            val (t, all) = withContext(Dispatchers.Default) { val t = NhData.sections(NhRoads.limits(now), r.pts, r.cum); t to NhData.over(r.limits, t) }
++            if (nhRoute !== r) nhSaid.clear()
++            nhTemp = t; nhLimits = all; nhKey = k; nhRoute = r
++        }
++        // each one said once, about half a mile before it (a sign for it is on the map by then too)
++        if (!limitsOn()) return
++        val at = curProgress
++        val s = nhTemp.firstOrNull { it.end > at } ?: return
++        if (s.off - at !in 0.0..1000.0) return
++        val before = r.limits.firstOrNull { at >= it.off && at < it.end }?.ms ?: speedLimit
++        if (before != null && before <= s.ms + 0.3) return
++        if (!nhSaid.add(Math.round(s.off / 500.0) * 1000 + Math.round(s.ms))) return
++        val n = Math.round(s.ms * (if (imperial) 2.23694 else 3.6)).toInt()
++        raiseAlert("incident", L.t("Temporary limit {0} in {1}", n, Geo.fmtDist(s.off - at, imperial)), 7000)
++        if (prefs.b(PreferenceKeys.LIMIT_SOUNDS, true)) speak(L.t("Temporary {0} limit in {1}", n, Geo.spoken(s.off - at, imperial)), true)
++    }
++    /**
++     * A lane closure on a motorway that National Highways' own complete, recent list doesn't have within half a mile: it stays on
++     * the map, but isn't announced. (Not taken off: theirs is some minutes behind, and a new one could be real.)
++     */
++    private fun laneClosureInDoubt(inc: Incident, off: Double, r: Route): Boolean {
++        if (inc.cat != "laneClosed" || !NhRoads.on(prefs)) return false
++        val st = r.steps.lastOrNull { it.off <= off + 50.0 } ?: return false
++        if (!NhData.motorway(st.ref + " " + st.street)) return false
++        val known = NhRoads.closures(System.currentTimeMillis()) ?: return false
++        return known.none { a -> a.pts.any { p -> inc.pts.any { q -> Math.abs(p.lat - q.lat) < 0.01 && Geo.dist(p, q) < 800.0 } } }
 +    }
 +
 +    // ---- the price of the last fill-up, and what Home Assistant is told ----
@@ -442,7 +525,7 @@ index fd82893..e9d8ce1 100644
      /** How far you've really driven since this route started (by GPS, not the route's length). */
      val drivenThisRoute: Double get() = if (navStartMs > 0) max(0.0, tripDist - navStartDist) else 0.0
  
-@@ -3950,7 +4065,7 @@ class NavEngine(private val ctx: Context, val prefs: Prefs, val map: MapBinding)
+@@ -3950,7 +4109,7 @@ class NavEngine(private val ctx: Context, val prefs: Prefs, val map: MapBinding)
          // the other screen (phone or car) follows onto the same trip
          dest?.let { d -> try { RouteSync.started(this, d, via) } catch (e: Exception) { } }
          said.clear(); lastIdx = 0; initialRouteSnapPending = true; zoomOffset = 0.0
@@ -451,7 +534,25 @@ index fd82893..e9d8ce1 100644
          try { startDriven() } catch (e: Exception) { }
          lastFasterCheck = System.currentTimeMillis(); faster = null; lastTrafficAt = 0L
          dest?.let { d -> prefs.put(PreferenceKeys.RESUME, org.json.JSONObject().put("n", d.name).put("s", d.sub).put("la", d.pos.lat).put("lo", d.pos.lon).put("t", System.currentTimeMillis()).toString()) }
-@@ -7139,8 +7254,9 @@ class NavEngine(private val ctx: Context, val prefs: Prefs, val map: MapBinding)
+@@ -4485,7 +4644,7 @@ class NavEngine(private val ctx: Context, val prefs: Prefs, val map: MapBinding)
+     /** While navigating a TomTom route: the posted limit for exactly where you are on it, updated with every GPS fix. */
+     private fun applyRouteLimit(r: Route, prog: Double, p: Fix) {
+         if (!limitsOn()) return
+-        val secs = r.limits
++        val secs = limitsOf(r)
+         // a few metres ahead, to make up for the GPS being about a second behind. On the car screen more: the car's position comes
+         // every second or two and the picture is a moment late reaching the screen, so the new limit showed well after the sign (timblr1989, #494)
+         val lead = if (isCar) 1.5 + min(carGapMs / 2000.0, 1.5) - 0.4 else 0.4
+@@ -4547,7 +4706,7 @@ class NavEngine(private val ctx: Context, val prefs: Prefs, val map: MapBinding)
+         showNextLimit(r, at, nx, secs, osm)
+         routeLimitAt = System.currentTimeMillis(); routeLimitShown = true
+         pendHits = 0; pendLimit = -2.0
+-        if (speedLimit != hit.ms || limitEstimated) { speedLimit = hit.ms; limitEstimated = false; noteLimit(hit.ms, "the route (" + r.from.ifBlank { "offline" } + ")", false) }
++        if (speedLimit != hit.ms || limitEstimated) { speedLimit = hit.ms; limitEstimated = false; noteLimit(hit.ms, if (nhTemp.any { nhRoute === r && at >= it.off && at < it.end && abs(it.ms - hit.ms) < 0.1 }) "National Highways" else "the route (" + r.from.ifBlank { "offline" } + ")", false) }
+         checkLimitChange(hit.ms, false)
+         limitOkAt = routeLimitAt; limitOkPos = p.pos
+     }
+@@ -7139,8 +7298,9 @@ class NavEngine(private val ctx: Context, val prefs: Prefs, val map: MapBinding)
          val min = ((sec - r.created) / 60L).toInt().coerceAtLeast(0)
          val ago = when { min < 1 -> L.t("just now"); min < 60 -> L.t("{0} min ago", min); else -> L.t("{0} h ago", min / 60) }
          val from = if (r.source == "user") L.t("From another driver · {0}", ago) else ago
@@ -463,7 +564,16 @@ index fd82893..e9d8ce1 100644
              voteId = if (r.id in sharedVoted) "" else r.id, sub = from)
          speak(text, true)
      }
-@@ -8530,7 +8646,7 @@ class NavEngine(private val ctx: Context, val prefs: Prefs, val map: MapBinding)
+@@ -7732,7 +7892,7 @@ class NavEngine(private val ctx: Context, val prefs: Prefs, val map: MapBinding)
+         val worksOn = prefs.b("roadworkswarn", true)
+         // "Police warnings" off: the traffic service's "Police directing traffic" gives no line, pop-up or voice (desko1973, #569)
+         val policeOn = prefs.b(PreferenceKeys.POLICE_WARN, true)
+-        val next = incMatches.filter { it.second > progress - 30 && (worksOn || !it.first.cat.contains("work", true)) && (policeOn || !isPolice(it.first)) }.minByOrNull { it.second }
++        val next = incMatches.filter { it.second > progress - 30 && (worksOn || !it.first.cat.contains("work", true)) && (policeOn || !isPolice(it.first)) && !laneClosureInDoubt(it.first, it.second, r) }.minByOrNull { it.second }
+         if (next == null) { incidentAhead = null; return }
+         val d = max(0.0, next.second - progress)
+         if (d > 15_000) { incidentAhead = null; return }
+@@ -8530,7 +8690,7 @@ class NavEngine(private val ctx: Context, val prefs: Prefs, val map: MapBinding)
                  val secsT = (System.currentTimeMillis() - navStartMs) / 1000.0
                  val dd = max(0.0, tripDist - navStartDist)
                  val sideA = try { arrivalSide(r, r.steps.lastOrNull()?.maneuver ?: "") } catch (e: Exception) { "" }
@@ -472,7 +582,7 @@ index fd82893..e9d8ce1 100644
                  try { finishDriven(dest?.name ?: L.t("Destination")) } catch (e: Exception) { }
                  // how long it really took, for next time ([JourneyTimes]; offline routes, real drives only)
                  val tf = tripFrom; val td = dest?.pos
-@@ -8543,7 +8659,8 @@ class NavEngine(private val ctx: Context, val prefs: Prefs, val map: MapBinding)
+@@ -8543,7 +8703,8 @@ class NavEngine(private val ctx: Context, val prefs: Prefs, val map: MapBinding)
                  evPieceEnd()
                  navStartMs = 0L
                  arrivalMoment(a)
@@ -482,7 +592,7 @@ index fd82893..e9d8ce1 100644
              }
              arriveFlash = true
              scope.launch { delay(7000); arriveFlash = false }
-@@ -10639,10 +10756,22 @@ object CarDiag {
+@@ -10639,10 +10800,22 @@ object CarDiag {
      @Volatile var gps = ""
  }
  
@@ -505,11 +615,330 @@ index fd82893..e9d8ce1 100644
      /** Runtime permissions (granted through Android Auto) for the car's speed and its battery level. */
      const val CAR_SPEED = "com.google.android.gms.permission.CAR_SPEED"
      const val CAR_FUEL = "com.google.android.gms.permission.CAR_FUEL"
+diff --git a/app/src/main/kotlin/com/headunit/launcher/NhRoads.kt b/app/src/main/kotlin/com/headunit/launcher/NhRoads.kt
+new file mode 100644
+index 0000000..6099df0
+--- /dev/null
++++ b/app/src/main/kotlin/com/headunit/launcher/NhRoads.kt
+@@ -0,0 +1,313 @@
++package com.headunit.launcher
++
++import androidx.compose.runtime.getValue
++import androidx.compose.runtime.mutableStateOf
++import androidx.compose.runtime.setValue
++import org.json.JSONArray
++import org.json.JSONObject
++import java.util.concurrent.Executors
++
++/** One stretch of motorway or major A-road from National Highways: a temporary limit ([ms], 0 for a closure or works), one carriageway. */
++internal class NhArea(val id: String, val ms: Double, val dir: String, val pts: List<LL>)
++
++/**
++ * National Highways' feeds (DATEX II as JSON) read into [NhArea]s, and matched to a route. No network and no state, so it can be tested
++ * on its own. The JSON follows an XML schema whose nesting has changed between versions, so fields are found by name, not by path.
++ */
++internal object NhData {
++    private fun find(x: Any?, key: String, out: MutableList<Any>, depth: Int = 0) {
++        if (depth > 40) return
++        when (x) {
++            is JSONArray -> for (i in 0 until x.length()) find(x.opt(i), key, out, depth + 1)
++            is JSONObject -> for (k in x.keys()) { val v = x.opt(k) ?: continue; if (v == JSONObject.NULL) continue; if (k == key) out += v; find(v, key, out, depth + 1) }
++        }
++    }
++    private fun all(x: Any?, key: String): List<Any> = ArrayList<Any>().also { find(x, key, it) }
++    private fun first(x: Any?, key: String): Any? = all(x, key).firstOrNull()
++    /** The words or number in a value that may be plain, {"value": …} or a list. */
++    private fun text(x: Any?, depth: Int = 0): String? = when {
++        x == null || depth > 6 || x == JSONObject.NULL -> null
++        x is JSONObject -> listOf("value", "values", "_", "#text").firstNotNullOfOrNull { text(x.opt(it), depth + 1) }
++        x is JSONArray -> (0 until x.length()).firstNotNullOfOrNull { text(x.opt(it), depth + 1) }
++        else -> x.toString().trim().ifBlank { null }
++    }
++
++    /** "2026-12-28T02:00:00Z", with an offset, or with neither (UTC). */
++    fun time(s: String?): Long? {
++        val t = s?.trim() ?: return null
++        return try { java.time.OffsetDateTime.parse(t).toInstant().toEpochMilli() } catch (e: Exception) {
++            try { java.time.LocalDateTime.parse(t).toInstant(java.time.ZoneOffset.UTC).toEpochMilli() } catch (e: Exception) { null }
++        }
++    }
++
++    /** "northBound", "NB", "M6 southbound…" as N, S, E or W; "" for clockwise and anything else. */
++    fun direction(s: String?): String {
++        val t = s?.lowercase()?.replace(Regex("[\\s_-]"), "") ?: return ""
++        return when { "northbound" in t || t == "nb" -> "N"; "southbound" in t || t == "sb" -> "S"; "eastbound" in t || t == "eb" -> "E"; "westbound" in t || t == "wb" -> "W"; else -> "" }
++    }
++
++    fun points(s: String): List<LL> {
++        val n = s.trim().split(Regex("[\\s,]+")).mapNotNull { it.toDoubleOrNull() }
++        // (latitude first; anything not in Great Britain is a sign it has been misread)
++        return (0 until n.size / 2).map { LL(n[it * 2], n[it * 2 + 1]) }.filter { it.lat in 49.0..61.0 && it.lon in -9.0..3.0 }
++    }
++
++    /** The parts of a location that each hold one line, with what's written beside it. */
++    private fun lines(x: Any?, out: MutableList<Pair<Any, String>>, depth: Int = 0) {
++        if (depth > 40) return
++        when (x) {
++            is JSONArray -> for (i in 0 until x.length()) lines(x.opt(i), out, depth + 1)
++            is JSONObject -> for (k in x.keys()) {
++                val v = x.opt(k)
++                if (k == "posList") { if (v is JSONArray && v.length() > 0 && v.opt(0) !is Number) for (i in 0 until v.length()) text(v.opt(i))?.let { out += x to it }
++                    else if (v is JSONArray) out += x to (0 until v.length()).joinToString(" ") { v.opt(it).toString() } else text(v)?.let { out += x to it } }
++                else lines(v, out, depth + 1)
++            }
++        }
++    }
++
++    class Read(val areas: List<NhArea>, val unconfirmed: Int)
++
++    /**
++     * The stretches in force at [now] in one page. [planned]: from the planned feed, whose records say when they end; an unplanned one
++     * always "ends" 15 minutes after it starts, even while it's still being updated, so it counts while it's active and fresh.
++     * Only what National Highways marks as active: a planned one inside its hours but not confirmed yet is only counted.
++     * [speed]: temporary limits (advisory ones left out), otherwise closures and works.
++     */
++    fun read(body: String, planned: Boolean, speed: Boolean, now: Long): Read {
++        val out = ArrayList<NhArea>(); var waiting = 0
++        val root = JSONObject(body)
++        for (group in all(root, "situationRecord")) {
++            val recs = if (group is JSONArray) (0 until group.length()).mapNotNull { group.opt(it) } else listOf(group)
++            for (r in recs) try {
++                val v = first(r, "validity")
++                val status = text(first(v, "validityStatus"))?.lowercase() ?: ""
++                val start = time(text(first(v, "overallStartTime"))); val end = time(text(first(v, "overallEndTime")))
++                if (status == "suspended" || (start != null && start > now)) continue
++                if (planned) { if (end != null && end < now) continue }
++                else { val upd = time(text(first(r, "situationRecordVersionTime"))) ?: start; if (upd != null && now - upd > 48 * 3_600_000L) continue }
++                var ms = 0.0
++                if (speed) {
++                    ms = (text(first(r, "temporarySpeedLimit"))?.toDoubleOrNull() ?: continue) / 3.6
++                    // (0: the limit has ended. An advisory one isn't the limit)
++                    if (ms < 2.0 || text(first(r, "complianceOption"))?.contains("advis", true) == true) continue
++                }
++                if (status != "active") { waiting++; continue }
++                val id = text(first(r, "idG")) ?: text(first(r, "id")) ?: "?"
++                val loc = first(r, "locationReference") ?: r
++                val whole = direction(text(first(loc, "directionOnLinearSection"))).ifBlank { all(loc, "locationDescription").firstNotNullOfOrNull { d -> direction(text(d)).ifBlank { null } } ?: "" }
++                // (words such as "both directions" win over the one carriageway that's named)
++                val both = all(r, "generalPublicComment").any { it.toString().contains(Regex("both (directions|ways|carriageways)", RegexOption.IGNORE_CASE)) }
++                val found = ArrayList<Pair<Any, String>>().also { lines(loc, it) }
++                for ((_, line) in found) { val p = points(line); if (p.size >= 2) out += NhArea(id, ms, if (both) "*" else whole, p) }
++            } catch (e: Exception) { }
++        }
++        return Read(out, waiting)
++    }
++
++    private fun turn(a: Double, b: Double) = Math.abs((a - b + 540.0) % 360.0 - 180.0)
++
++    /**
++     * Where [a] runs along the route ([from] to [to], metres along it), or null when it's another road or the other carriageway. The two
++     * carriageways are too close together to go by distance alone: the direction it's named for has to be the way the route goes
++     * there; with none (the M25's are "clockwise"), its line has to run the same way as the route and lie closer to it.
++     */
++    fun along(a: NhArea, pts: List<LL>, cum: DoubleArray): Pair<Double, Double>? {
++        if (pts.size < 2) return null
++        val near = if (a.dir.isBlank()) 14.0 else 30.0
++        val ky = 110574.0; val kx = Math.cos(Math.toRadians(a.pts[0].lat)) * 111320.0
++        // the route's part inside the stretch's box: most of a long route isn't anywhere near
++        val m = 0.002
++        val laMin = a.pts.minOf { it.lat } - m; val laMax = a.pts.maxOf { it.lat } + m; val loMin = a.pts.minOf { it.lon } - m; val loMax = a.pts.maxOf { it.lon } + m
++        val segs = (0 until pts.size - 1).filter { i ->
++            val p = pts[i]; val q = pts[i + 1]
++            Math.max(p.lat, q.lat) >= laMin && Math.min(p.lat, q.lat) <= laMax && Math.max(p.lon, q.lon) >= loMin && Math.min(p.lon, q.lon) <= loMax
++        }
++        if (segs.isEmpty()) return null
++        fun project(p: LL): Double? {
++            var bd = near; var bo = -1.0
++            for (i in segs) {
++                val ax = (pts[i].lon - p.lon) * kx; val ay = (pts[i].lat - p.lat) * ky
++                val dx = (pts[i + 1].lon - pts[i].lon) * kx; val dy = (pts[i + 1].lat - pts[i].lat) * ky
++                val l2 = dx * dx + dy * dy
++                val t = if (l2 > 0) (-(ax * dx + ay * dy) / l2).coerceIn(0.0, 1.0) else 0.0
++                val d = Math.hypot(ax + dx * t, ay + dy * t)
++                if (d < bd) { bd = d; bo = cum[i] + (cum[i + 1] - cum[i]) * t }
++            }
++            return if (bo >= 0) bo else null
++        }
++        // points every 60 m or so along its line, in order
++        val offs = ArrayList<Double>()
++        for (i in 0 until a.pts.size - 1) {
++            val p = a.pts[i]; val q = a.pts[i + 1]
++            val n = Math.ceil(Geo.dist(p, q) / 60.0).toInt().coerceIn(1, 2000)
++            for (k in 0..n) if (k < n || i == a.pts.size - 2) project(LL(p.lat + (q.lat - p.lat) * k / n, p.lon + (q.lon - p.lon) * k / n))?.let { offs += it }
++        }
++        if (offs.size < 3) return null
++        val forward = offs.zipWithNext().count { (x, y) -> y > x }; val back = offs.zipWithNext().count { (x, y) -> y < x }
++        // the longest run without a gap: a road crossing the route touches it only for a moment
++        val s = offs.sorted(); var bestA = s[0]; var bestB = s[0]; var st = s[0]
++        for (i in 1..s.size) if (i == s.size || s[i] - s[i - 1] > 300.0) { if (s[i - 1] - st > bestB - bestA) { bestA = st; bestB = s[i - 1] }; if (i < s.size) st = s[i] }
++        if (bestB - bestA < 120.0) return null
++        when (a.dir) {
++            "*" -> {}
++            "" -> if (back >= forward) return null
++            else -> {
++                fun at(o: Double): LL { val i = cum.indexOfFirst { it >= o }.let { if (it < 0) pts.size - 1 else it }; return pts[i.coerceIn(0, pts.size - 1)] }
++                val p = at(bestA); val q = at(bestB)
++                val want = when (a.dir) { "N" -> 0.0; "E" -> 90.0; "S" -> 180.0; else -> 270.0 }
++                val way = if (Geo.dist(p, q) > 100.0) Geo.bearing(p, q) else return null
++                // (a motorway named northbound runs due west in places, never the opposite way)
++                if (turn(way, want) > 110.0) return null
++            }
++        }
++        return bestA to bestB
++    }
++
++    /** The temporary limits along the route as sections in order: overlaps take the lower, and short gaps between equal ones are closed. */
++    fun sections(areas: List<NhArea>, pts: List<LL>, cum: DoubleArray): List<LimitSec> {
++        val raw = areas.filter { it.ms > 0 }.mapNotNull { a -> along(a, pts, cum)?.let { LimitSec(it.first, it.second, a.ms) } }
++        if (raw.isEmpty()) return emptyList()
++        val cuts = raw.flatMap { listOf(it.off, it.end) }.distinct().sorted()
++        val out = ArrayList<LimitSec>()
++        for ((x, y) in cuts.zipWithNext()) {
++            val ms = raw.filter { it.off <= x && it.end >= y }.minOfOrNull { it.ms } ?: continue
++            val l = out.lastOrNull()
++            if (l != null && Math.abs(l.ms - ms) < 0.3 && x - l.end < 600.0) out[out.size - 1] = LimitSec(l.off, y, l.ms) else out += LimitSec(x, y, ms)
++        }
++        return out
++    }
++
++    /** The route's own limits with the temporary ones laid over them, where they're lower (or where the route has none). */
++    fun over(base: List<LimitSec>, temp: List<LimitSec>): List<LimitSec> {
++        if (temp.isEmpty()) return base
++        val cuts = (base + temp).flatMap { listOf(it.off, it.end) }.distinct().sorted()
++        val out = ArrayList<LimitSec>()
++        for ((x, y) in cuts.zipWithNext()) {
++            if (y - x < 1.0) continue
++            val b = base.firstOrNull { it.off <= x && it.end >= y }?.ms?.takeIf { it >= 2.0 }
++            val t = temp.firstOrNull { it.off <= x && it.end >= y }?.ms
++            val ms = if (b != null && t != null) Math.min(b, t) else b ?: t ?: continue
++            val l = out.lastOrNull()
++            if (l != null && Math.abs(l.ms - ms) < 0.1 && x - l.end < 1.5) out[out.size - 1] = LimitSec(l.off, y, l.ms) else out += LimitSec(x, y, ms)
++        }
++        return out
++    }
++
++    /** The next page: only ever on National Highways' own address, as the key goes with it. */
++    fun next(link: String?, was: String): String? {
++        val l = link?.trim().orEmpty()
++        if (l.isBlank()) return null
++        val u = if (l.startsWith("https://", true)) l else if (l.contains("://")) return null
++            else was.replace(Regex("[?&]pageCursor=[^&]*"), "").let { it + (if ('?' in it) "&" else "?") + "pageCursor=" + java.net.URLEncoder.encode(l, "UTF-8") }
++        return u.takeIf { it.startsWith(HOST) && it != was }
++    }
++
++    const val HOST = "https://api.data.nationalhighways.co.uk/"
++
++    /** Motorways, whose lane closures National Highways has signs for: "M6", "A1(M)", and not "A38". */
++    fun motorway(road: String) = Regex("(?<![A-Z0-9])(M\\d{1,3}|A\\d{1,4}\\(M\\)|A\\d{1,4}M)(?![0-9])").containsMatchIn(road.uppercase())
++}
++
++/**
++ * Temporary speed limits and closures on England's motorways and major A-roads, from National Highways (free, with your own key:
++ * Settings › Keys & accounts). Looked up only while there's a route in England, and shared by the phone's and the car's screen.
++ */
++object NhRoads {
++    var status by mutableStateOf("")
++    private const val BASE = NhData.HOST
++    private val io = Executors.newSingleThreadExecutor { r -> Thread(r, "nh-roads").apply { isDaemon = true } }
++    private class Feed(val path: String, val planned: Boolean, val speed: Boolean, val every: Long, val good: Long) {
++        @Volatile var areas: List<NhArea> = emptyList(); @Volatile var at = 0L; @Volatile var tried = 0L; @Volatile var whole = false; @Volatile var waiting = 0
++        fun fresh(now: Long) = at > 0L && now - at < good
++    }
++    private val feeds = listOf(
++        Feed("sma/v1.0/speedManagedAreas?speedRestrictionType=planned", true, true, 45 * 60_000L, 3 * 3_600_000L),
++        Feed("sma/v1.0/speedManagedAreas?speedRestrictionType=unplanned", false, true, 5 * 60_000L, 20 * 60_000L),
++        Feed("roads/v2.0/closures?closureType=unplanned", false, false, 5 * 60_000L, 20 * 60_000L),
++        Feed("roads/v2.0/closures?closureType=planned", true, false, 60 * 60_000L, 3 * 3_600_000L))
++    /** Goes up each time something new has come in. */
++    @Volatile var version = 0; private set
++    @Volatile private var busy = false
++    @Volatile private var lastAsk = 0L
++    @Volatile private var holdUntil = 0L
++
++    fun on(prefs: Prefs) = prefs.s(PreferenceKeys.NH_KEY, "").isNotBlank() && prefs.b(PreferenceKeys.NH_ON, true)
++    fun forget() { for (f in feeds) { f.areas = emptyList(); f.at = 0L; f.tried = 0L }; holdUntil = 0L; status = ""; version++ }
++
++    /** The limits in force now, or none once they're too old to go by. */
++    internal fun limits(now: Long): List<NhArea> = feeds.filter { it.speed && it.fresh(now) }.flatMap { it.areas }
++    /** Closures and works in force now; null unless both lists are complete and recent, so nothing is ruled out on half the picture. */
++    internal fun closures(now: Long): List<NhArea>? = feeds.filter { !it.speed }.let { c -> if (c.all { it.fresh(now) && it.whole }) c.flatMap { it.areas } else null }
++    /** When the newest speed limits go out of date, so what's shown is worked out again then. */
++    internal fun freshKey(now: Long) = feeds.joinToString("") { if (it.fresh(now)) "1" else "0" } + version
++
++    private fun inEngland(pts: List<LL>) = pts.any { it.lat in 49.8..55.9 && it.lon in -6.5..1.9 }
++
++    /** Called every few seconds on a route: looks up whichever list is due. Never waits. */
++    internal fun tick(prefs: Prefs, pts: List<LL>) {
++        val now = System.currentTimeMillis()
++        if (busy || !on(prefs) || Net.offline || now < holdUntil) return
++        val due = feeds.filter { now - maxOf(it.at, it.tried) >= if (it.at >= it.tried) it.every else 2 * 60_000L }
++        if (due.isEmpty() || !inEngland(pts)) return
++        busy = true
++        val key = prefs.s(PreferenceKeys.NH_KEY, "").trim()
++        io.execute {
++            try { for (f in due) if (!load(f, key)) break } finally { busy = false; tell() }
++        }
++    }
++
++    private fun tell() {
++        if (holdUntil > System.currentTimeMillis()) return
++        val now = System.currentTimeMillis()
++        val at = feeds.filter { it.speed }.maxOf { it.at }
++        if (at > 0L) status = L.t("Updated {0}: {1} temporary limits in force in England, {2} not confirmed yet", Clock.hm(at), limits(now).map { it.id }.distinct().size, feeds.filter { it.speed }.sumOf { it.waiting })
++    }
++
++    /** One list, all its pages. False: stop asking for now (the key is refused, or too many requests). */
++    private fun load(f: Feed, key: String): Boolean {
++        f.tried = System.currentTimeMillis()
++        val now = System.currentTimeMillis()
++        val utc = java.time.format.DateTimeFormatter.ofPattern("yyyy-MM-dd'T'HH:mm:ss").withZone(java.time.ZoneOffset.UTC)
++        fun t(ms: Long) = utc.format(java.time.Instant.ofEpochMilli(ms))
++        val from = if (f.planned) now else now - 24 * 3_600_000L; val to = if (f.planned) now + 12 * 3_600_000L else now + 2 * 3_600_000L
++        var url: String? = BASE + f.path + "&startDateTime=" + t(from) + "&endDateTime=" + t(to)
++        val got = ArrayList<NhArea>(); var waiting = 0; var pages = 0
++        try {
++            while (url != null && pages < 25) {
++                val r = ask(url, key)
++                if (r.code == 401 || r.code == 403) { status = refused(f); holdUntil = if (f.speed) now + 30 * 60_000L else 0L; f.tried = now + 30 * 60_000L; return !f.speed }
++                if (r.code == 429) { holdUntil = now + 90_000L; return false }
++                if (!r.ok) return true
++                val p = NhData.read(r.body, f.planned, f.speed, now); got += p.areas; waiting += p.unconfirmed; pages++
++                url = NhData.next(r.next, url)
++            }
++        } catch (e: Exception) { status = L.t("Couldn't reach National Highways. It keeps trying"); return true } catch (e: OutOfMemoryError) { return true }
++        f.whole = url == null; f.areas = got; f.waiting = waiting; f.at = System.currentTimeMillis(); version++
++        return true
++    }
++    private fun refused(f: Feed) = L.t("National Highways refused the key for {0}", if (f.speed) "Speed Managed Areas" else "Road and Lane Closures")
++
++    /** Ten requests a minute are allowed, so they're kept 6.5 seconds apart. */
++    private fun ask(url: String, key: String): Http.Reply {
++        val wait = lastAsk + 6_500L - System.currentTimeMillis()
++        if (wait in 1..6_500L) Thread.sleep(wait)
++        lastAsk = System.currentTimeMillis()
++        return Http.request(url, headers = mapOf("Ocp-Apim-Subscription-Key" to key, "X-Response-MediaType" to "application/json", "Accept" to "application/json"),
++            readMs = 30_000, maxBytes = 16 * 1024 * 1024, what = "National Highways", follow = false)
++    }
++
++    /** For the settings page: whether the key works for each of the two lists (blocking: off the main thread). */
++    fun check(key: String): String {
++        val now = System.currentTimeMillis(); val bad = ArrayList<String>()
++        val utc = java.time.format.DateTimeFormatter.ofPattern("yyyy-MM-dd'T'HH:mm:ss").withZone(java.time.ZoneOffset.UTC)
++        fun t(ms: Long) = utc.format(java.time.Instant.ofEpochMilli(ms))
++        for (f in listOf(feeds[1], feeds[2])) {
++            val r = try { ask(BASE + f.path + "&startDateTime=" + t(now - 24 * 3_600_000L) + "&endDateTime=" + t(now + 2 * 3_600_000L), key.trim()) } catch (e: Exception) { return L.t("Couldn't reach National Highways") }
++            if (r.code == 401 || r.code == 403) bad += refused(f)
++            else if (!r.ok) bad += "HTTP ${r.code}"
++            else try { NhData.read(r.body, f.planned, f.speed, now) } catch (e: Exception) { bad += L.t("National Highways' answer couldn't be read") }
++        }
++        return if (bad.isEmpty()) L.t("The key works for both lists") else bad.distinct().joinToString(". ")
++    }
++}
 diff --git a/app/src/main/kotlin/com/headunit/launcher/Prefs.kt b/app/src/main/kotlin/com/headunit/launcher/Prefs.kt
-index b1860f8..f4c5c43 100644
+index b1860f8..7677935 100644
 --- a/app/src/main/kotlin/com/headunit/launcher/Prefs.kt
 +++ b/app/src/main/kotlin/com/headunit/launcher/Prefs.kt
-@@ -270,6 +270,23 @@ internal object PreferenceKeys {
+@@ -270,6 +270,26 @@ internal object PreferenceKeys {
      const val FORCESETUP = "forcesetup"
      const val FUELMPG = "fuelmpg"
      const val FUELPPL = "fuelppl"
@@ -530,15 +959,18 @@ index b1860f8..f4c5c43 100644
 +    /** Home Assistant: the private addresses it gave this app (one per line), and the ID this app is known by there. */
 +    const val HA_HOOKS = "ha_hooks"
 +    const val HA_DEVICE = "ha_device"
++    /** National Highways: your key, and whether its temporary limits and closures are used. */
++    const val NH_KEY = "nh_key"
++    const val NH_ON = "nh_on"
      /** The fuel (or charging) the trip has really cost so far, on the trip card, and its total when you arrive (ZarulOfficial #316). */
      const val LIVE_FUEL = "livefuel"
      const val FURNITURE3D = "furniture3d"
-@@ -624,7 +641,7 @@ class Prefs(ctx: Context) {
+@@ -624,7 +644,7 @@ class Prefs(ctx: Context) {
          /** Kept in the small, often-written file (see spOften). */
          val OFTEN_KEYS = setOf(PreferenceKeys.RESUME)
          /** The API keys: only in a backup when asked for (and an old Mapbox token, which an old backup can bring back). */
 -        val SECRET_KEYS = setOf("mbtoken", PreferenceKeys.API_KEY, PreferenceKeys.GOOGLE_API_KEY, PreferenceKeys.METOFFICE_KEY,
-+        val SECRET_KEYS = setOf("mbtoken", PreferenceKeys.API_KEY, PreferenceKeys.GOOGLE_API_KEY, PreferenceKeys.METOFFICE_KEY, PreferenceKeys.HA_HOOKS, PreferenceKeys.HA_DEVICE,
++        val SECRET_KEYS = setOf("mbtoken", PreferenceKeys.API_KEY, PreferenceKeys.GOOGLE_API_KEY, PreferenceKeys.METOFFICE_KEY, PreferenceKeys.HA_HOOKS, PreferenceKeys.HA_DEVICE, PreferenceKeys.NH_KEY,
              // (the random ID for shared reports: two phones restored from one backup shouldn't look like one phone to the server)
              PreferenceKeys.SHARED_INSTALL, PreferenceKeys.SHARED_SENT)
          var RAW: HashMap<String, String>? = null
@@ -1164,7 +1596,7 @@ index f5cdb50..5c4f2a4 100644
      val ev = engine.prefs.s(PreferenceKeys.FUEL_TYPE, "E10") == "EV"
      val costText = L.t("{0} so far", formatMoney(engine.prefs, cost))
 diff --git a/app/src/main/kotlin/com/headunit/launcher/ui/SettingsIndex.kt b/app/src/main/kotlin/com/headunit/launcher/ui/SettingsIndex.kt
-index ce23c75..a3c8645 100644
+index ce23c75..90eff4a 100644
 --- a/app/src/main/kotlin/com/headunit/launcher/ui/SettingsIndex.kt
 +++ b/app/src/main/kotlin/com/headunit/launcher/ui/SettingsIndex.kt
 @@ -314,6 +314,12 @@ private val allSettingsIndex = listOf(
@@ -1180,16 +1612,17 @@ index ce23c75..a3c8645 100644
      SettingRef("Live fuel cost", "What the trip has cost so far, and the total when you arrive", "Live fuel cost", 11),
      SettingRef("Forget what it learned", "", "What your car has learned", 11),
      SettingRef("Update automatically", "Offline map data and town names update by themselves, on Wi-Fi or mobile data", "Downloaded areas", 12),
-@@ -362,6 +368,7 @@ private val allSettingsIndex = listOf(
+@@ -362,6 +368,8 @@ private val allSettingsIndex = listOf(
      SettingRef("Map test screen", "", "Map test screen", 15),
      SettingRef("Search results", "", "Search", 16),
      SettingRef("Search as I type", "Shows results while you type.", "Search", 16),
++    SettingRef("National Highways key", "Temporary speed limits and lane closures on England's motorways", "National Highways (England)", 16),
 +    SettingRef("Connect to Home Assistant", "Trip, arrival time and fuel as entities (Nabu Casa)", "Home Assistant", 16),
      SettingRef("Met Office API key", "UK weather from the Met Office", "Weather", 16),
      SettingRef("API key", "Needed for online routes, accurate address search, live traffic and sharp satellite", "Map accounts", 16),
      SettingRef("Feedback or a problem", "Send a bug report or an idea, with the app version and your unit", "Feedback", 17),
 diff --git a/app/src/main/kotlin/com/headunit/launcher/ui/SettingsScreen.kt b/app/src/main/kotlin/com/headunit/launcher/ui/SettingsScreen.kt
-index da3319b..3dd7cb1 100644
+index da3319b..8a29161 100644
 --- a/app/src/main/kotlin/com/headunit/launcher/ui/SettingsScreen.kt
 +++ b/app/src/main/kotlin/com/headunit/launcher/ui/SettingsScreen.kt
 @@ -1471,6 +1471,28 @@ private fun FuelSection(prefs: Prefs, engine: NavEngine) {
@@ -1221,18 +1654,42 @@ index da3319b..3dd7cb1 100644
      EvLearnedGroup(prefs, engine)
      // (ZarulOfficial #316)
      SGroup(L.t("Live fuel cost")) {
-@@ -1863,6 +1885,7 @@ private fun KeysSection(prefs: Prefs, engine: NavEngine) {
+@@ -1863,6 +1885,8 @@ private fun KeysSection(prefs: Prefs, engine: NavEngine) {
              if (st.isNotBlank()) SNote(st)
          }
      }
 +    HaGroup(prefs)
++    NhGroup(prefs)
      // Horizon Maps on Play: the keys are the app's own (Plus) or not needed (the free OpenStreetMap version), so there's nothing to paste
      if (com.headunit.launcher.Plus.offered) {
          SGroup(L.t("Map accounts")) {
-@@ -1878,6 +1901,40 @@ private fun KeysSection(prefs: Prefs, engine: NavEngine) {
+@@ -1878,6 +1902,63 @@ private fun KeysSection(prefs: Prefs, engine: NavEngine) {
      }
  }
  
++/** National Highways' free feeds, with your own key. */
++@Composable
++private fun NhGroup(prefs: Prefs) {
++    val scope = rememberCoroutineScope()
++    var said by remember { mutableStateOf("") }
++    var busy by remember { mutableStateOf(false) }
++    val key = prefs.s(PreferenceKeys.NH_KEY, "")
++    SGroup(L.t("National Highways (England)"), footer = L.t("Free from developer.data.nationalhighways.co.uk: subscribe to Speed Managed Areas and to Road and Lane Closures, and paste your key. Covers motorways and major A-roads in England, where the electronic signs are set. The signs on the road always come first.") + "\n" + "Powered by National Highways' Transport Data Feeds") {
++        SFieldItem(L.t("National Highways key"), key, L.t("Kept on this phone, and left out of backups unless you include API keys"), placeholder = L.t("Paste the key"), password = true) { prefs.put(PreferenceKeys.NH_KEY, it.trim()); com.headunit.launcher.NhRoads.forget(); said = "" }
++        if (key.isNotBlank()) {
++            SToggle(prefs, L.t("Temporary limits and closures"), PreferenceKeys.NH_ON, true, L.t("A temporary limit on your route replaces the usual one. Motorway lane closures that National Highways doesn't have stay on the map but aren't announced"))
++            SItem(L.t("Test the key"), said.ifBlank { com.headunit.launcher.NhRoads.status.ifBlank { L.t("Checks both lists. It takes about 15 seconds") } }) {
++                SButton(if (busy) L.t("Checking…") else L.t("Test"), primary = true) {
++                    if (!busy) { busy = true; said = ""; scope.launch {
++                        said = kotlinx.coroutines.withContext(kotlinx.coroutines.Dispatchers.IO) { com.headunit.launcher.NhRoads.check(prefs.s(PreferenceKeys.NH_KEY, "")) }
++                        busy = false
++                    } }
++                }
++            }
++        }
++    }
++}
++
 +/** The trip as entities in your own Home Assistant. The token typed here is used once and never kept. */
 +@Composable
 +private fun HaGroup(prefs: Prefs) {
@@ -1449,5 +1906,98 @@ index 0000000..fcf4b72
 +        assertEquals(listOf("a", "c"), stopMoved(s, 1, null))
 +        assertEquals(s, stopMoved(s, 0, -1))
 +        assertEquals(s, stopMoved(s, 5, null))
++    }
++}
+diff --git a/app/src/test/kotlin/com/headunit/launcher/NhRoadsTest.kt b/app/src/test/kotlin/com/headunit/launcher/NhRoadsTest.kt
+new file mode 100644
+index 0000000..3c2431d
+--- /dev/null
++++ b/app/src/test/kotlin/com/headunit/launcher/NhRoadsTest.kt
+@@ -0,0 +1,87 @@
++package com.headunit.launcher
++
++import org.junit.Assert.assertEquals
++import org.junit.Assert.assertFalse
++import org.junit.Assert.assertNotNull
++import org.junit.Assert.assertNull
++import org.junit.Assert.assertTrue
++import org.junit.Test
++
++class NhRoadsTest {
++    private val now = NhData.time("2026-12-28T10:00:00Z")!!
++    private fun rec(id: String, kmh: String?, pos: String, dir: String, status: String = "active", start: String = "2026-12-01T00:00:00Z", end: String = "2027-02-01T00:00:00Z", upd: String = "2026-12-28T09:50:00Z", comp: String = "mandatory", note: String = "") =
++        """{"${if (kmh != null) "sitSpeedManagement" else "sitRoadOrCarriagewayOrLaneManagement"}":{"idG":"$id","situationRecordVersionTime":"$upd","validity":{"validityStatus":"$status","validityTimeSpecification":{"overallStartTime":"$start","overallEndTime":"$end"}},""" +
++        (if (kmh != null) """"temporarySpeedLimit":$kmh,"complianceOption":"$comp",""" else "") + (if (note.isNotBlank()) """"generalPublicComment":[{"comment":{"values":[{"lang":"en","value":"$note"}]}}],""" else "") +
++        """"locationReference":{"locLinearLocation":{"gmlLineString":{"locGmlLineString":{"posList":"$pos"}},"locSingleRoadLinearLocation":{"linearWithinLinearElement":[{"linearElement":{"locLinearElementByCode":{"roadName":"M6"}},"directionOnLinearSection":"$dir"}]}}}}}"""
++    private fun page(vararg r: String) = """{"D2Payload":{"situation":[${r.joinToString(",") { """{"idG":"S","situationRecord":[$it]}""" }}]}}"""
++    // a road due north, 10 km, a point every 100 m
++    private fun road(lon: Double = -2.0, north: Boolean = true): Pair<List<LL>, DoubleArray> {
++        val p = (0..100).map { LL(52.5 + it * 100.0 / 111195.0, lon) }.let { if (north) it else it.reversed() }
++        val c = DoubleArray(p.size); for (i in 1 until p.size) c[i] = c[i - 1] + Geo.dist(p[i - 1], p[i]); return p to c
++    }
++    private fun at(m: Double) = 52.5 + m / 111195.0
++    private val fifty = "80.4672"
++
++    @Test fun limitsInForceAreRead() {
++        val body = page(rec("A", fifty, "52.51 -2.0 52.53 -2.0", "northBound"), rec("OLD", fifty, "52.51 -2.0 52.53 -2.0", "northBound", end = "2026-12-20T00:00:00Z"),
++            rec("LATER", fifty, "52.51 -2.0 52.53 -2.0", "northBound", start = "2026-12-29T00:00:00Z"), rec("OVER", "0", "52.51 -2.0 52.53 -2.0", "northBound"),
++            rec("ADV", fifty, "52.51 -2.0 52.53 -2.0", "northBound", comp = "advisory"), rec("PLAN", fifty, "52.51 -2.0 52.53 -2.0", "northBound", status = "planned"), rec("SUS", fifty, "52.51 -2.0 52.53 -2.0", "northBound", status = "suspended"))
++        val r = NhData.read(body, true, true, now)
++        assertEquals(listOf("A"), r.areas.map { it.id }); assertEquals(1, r.unconfirmed); assertEquals("N", r.areas[0].dir)
++        assertEquals(50.0, r.areas[0].ms * 2.23694, 0.01)
++    }
++
++    @Test fun anUnplannedOneOutlivesItsFifteenMinutes() {
++        val on = rec("U", fifty, "52.51 -2.0 52.53 -2.0", "northBound", start = "2026-12-28T06:00:00Z", end = "2026-12-28T06:15:00Z")
++        val stale = rec("S", fifty, "52.51 -2.0 52.53 -2.0", "northBound", start = "2026-12-20T06:00:00Z", end = "2026-12-20T06:15:00Z", upd = "2026-12-20T06:00:00Z")
++        assertEquals(listOf("U"), NhData.read(page(on, stale), false, true, now).areas.map { it.id })
++    }
++
++    @Test fun oneThatCantBeReadDoesntLoseTheRest() {
++        assertEquals(1, NhData.read(page("""{"sitSpeedManagement":{"idG":"X","validity":7,"temporarySpeedLimit":"fast"}}""", rec("A", fifty, "52.51 -2.0 52.53 -2.0", "northBound")), true, true, now).areas.size)
++    }
++
++    private fun area(dir: String, a: Double, b: Double, lon: Double = -2.0, ms: Double = 22.352) = NhArea("x", ms, dir, listOf(LL(at(a), lon), LL(at(b), lon)))
++
++    @Test fun onlyYourCarriagewayCounts() {
++        val (p, c) = road()
++        val hit = NhData.along(area("N", 2000.0, 5000.0), p, c)
++        assertNotNull(hit); assertEquals(2000.0, hit!!.first, 30.0); assertEquals(5000.0, hit.second, 30.0)
++        // the other carriageway, 22 m away, and one whose line is drawn backwards
++        assertNull(NhData.along(area("S", 2000.0, 5000.0, -2.00032), p, c))
++        assertNotNull(NhData.along(area("N", 5000.0, 2000.0), p, c))
++        // no direction given: the line's own way decides
++        assertNotNull(NhData.along(area("", 2000.0, 5000.0), p, c)); assertNull(NhData.along(area("", 5000.0, 2000.0), p, c))
++        val (q, d) = road(north = false)
++        assertNull(NhData.along(area("N", 2000.0, 5000.0), q, d)); assertNotNull(NhData.along(area("S", 2000.0, 5000.0), q, d))
++    }
++
++    @Test fun aRoadCrossingOrBesideYoursDoesnt() {
++        val (p, c) = road()
++        assertNull(NhData.along(NhArea("x", 22.0, "E", listOf(LL(at(3000.0), -2.02), LL(at(3000.0), -1.98))), p, c))
++        assertNull(NhData.along(area("N", 2000.0, 5000.0, -2.0015), p, c))
++    }
++
++    @Test fun temporaryLimitsLieOverTheUsualOnes() {
++        val base = listOf(LimitSec(0.0, 10_000.0, 31.29))
++        val o = NhData.over(base, listOf(LimitSec(2000.0, 5000.0, 22.35)))
++        assertEquals(listOf(0.0 to 2000.0, 2000.0 to 5000.0, 5000.0 to 10_000.0), o.map { it.off to it.end }); assertEquals(22.35, o[1].ms, 0.01); assertEquals(31.29, o[2].ms, 0.01)
++        // never a higher one, and one where the route has none
++        assertEquals(13.4, NhData.over(listOf(LimitSec(0.0, 1000.0, 13.4)), listOf(LimitSec(0.0, 1000.0, 22.35)))[0].ms, 0.01)
++        assertEquals(22.35, NhData.over(emptyList(), listOf(LimitSec(0.0, 1000.0, 22.35)))[0].ms, 0.01)
++        val (p, c) = road()
++        val s = NhData.sections(listOf(area("N", 1000.0, 3000.0), area("N", 3200.0, 5000.0), area("N", 4000.0, 6000.0, ms = 17.88)), p, c)
++        assertEquals(2, s.size); assertEquals(4000.0, s[1].off, 40.0); assertEquals(17.88, s[1].ms, 0.01)
++    }
++
++    @Test fun motorwaysAreTold() {
++        for (r in listOf("M6", "A1(M)", "M6 Toll", "M6/A14")) assertTrue(r, NhData.motorway(r))
++        for (r in listOf("A38", "High Street", "B4144", "")) assertFalse(r, NhData.motorway(r))
++    }
++
++    @Test fun theKeyOnlyGoesToNationalHighways() {
++        val was = "https://api.data.nationalhighways.co.uk/sma/v1.0/speedManagedAreas?a=1"
++        assertNull(NhData.next("https://example.org/x", was)); assertNull(NhData.next("http://api.data.nationalhighways.co.uk/x", was)); assertNull(NhData.next(null, was))
++        assertEquals("$was&pageCursor=ab%3D", NhData.next("ab=", was)); assertEquals("$was&pageCursor=cd", NhData.next("cd", "$was&pageCursor=ab%3D"))
 +    }
 +}
