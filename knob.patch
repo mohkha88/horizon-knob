@@ -14,10 +14,10 @@ index 86bcb99..fdf963e 100644
              isMinifyEnabled = true
 diff --git a/app/src/main/kotlin/com/headunit/launcher/HaLink.kt b/app/src/main/kotlin/com/headunit/launcher/HaLink.kt
 new file mode 100644
-index 0000000..d9c8c1a
+index 0000000..1398449
 --- /dev/null
 +++ b/app/src/main/kotlin/com/headunit/launcher/HaLink.kt
-@@ -0,0 +1,214 @@
+@@ -0,0 +1,226 @@
 +package com.headunit.launcher
 +
 +import android.content.Context
@@ -225,15 +225,27 @@ index 0000000..d9c8c1a
 +
 +    /** The station you're at as the car screen goes away, to be compared with where it comes back. */
 +    fun leaving(): String? = at?.takeIf { counted != it }
++    /** How long you'd been stopped there by then. */
++    fun stoppedFor(now: Long): Long = if (at != null && since > 0L) now - since else 0L
 +
-+    /** Back at [station] after [awayMs], having left the car screen there: a fill-up, unless it was too quick or too long. */
-+    fun back(left: String?, station: String?, awayMs: Long): String? =
-+        if (left != null && left == station && counted != station && awayMs in STOPPED_MS..45 * 60_000L) { counted = station; station } else null
++    /**
++     * Back at [station] [awayMs] after leaving the car screen there, stopped [beforeMs] before that: one stop, counted from its start,
++     * as the car can switch the screen off and on again halfway through filling up. Long enough already: a fill-up. Otherwise the
++     * time so far counts towards it in [moved]. Hours later is another visit.
++     */
++    fun back(left: String?, station: String?, awayMs: Long, beforeMs: Long, now: Long): String? {
++        if (left == null || left != station || counted == station || awayMs !in 0..45 * 60_000L) return null
++        at = station
++        val total = awayMs + beforeMs.coerceAtLeast(0L)
++        if (total >= STOPPED_MS) { counted = station; return station }
++        since = now - total
++        return null
++    }
 +
 +    companion object { const val STOPPED_MS = 120_000L }
 +}
 diff --git a/app/src/main/kotlin/com/headunit/launcher/NavEngine.kt b/app/src/main/kotlin/com/headunit/launcher/NavEngine.kt
-index fd82893..bf346b2 100644
+index fd82893..7974d77 100644
 --- a/app/src/main/kotlin/com/headunit/launcher/NavEngine.kt
 +++ b/app/src/main/kotlin/com/headunit/launcher/NavEngine.kt
 @@ -622,6 +622,15 @@ class NavEngine(private val ctx: Context, val prefs: Prefs, val map: MapBinding)
@@ -260,7 +272,7 @@ index fd82893..bf346b2 100644
          RouteSync.unregister(this)
          stopLocation(); simJob?.cancel(); tts?.shutdown(); try { clearVia() } catch (e: Exception) { }
          // everything this engine had running (its timers and lookups) stops with it: the car screen makes a new
-@@ -1891,10 +1901,87 @@ class NavEngine(private val ctx: Context, val prefs: Prefs, val map: MapBinding)
+@@ -1891,10 +1901,97 @@ class NavEngine(private val ctx: Context, val prefs: Prefs, val map: MapBinding)
      /** The fuel (or charging) for [metres] of driving, from the economy and pump price in Settings, or null if they're not set. */
      fun fuelCostOf(metres: Double): Double? {
          val ev = prefs.s(PreferenceKeys.FUEL_TYPE, "E10") == "EV"
@@ -288,6 +300,7 @@ index fd82893..bf346b2 100644
 +    // ---- the price of the last fill-up, and what Home Assistant is told ----
 +    private val fillWatch = FillWatch()
 +    private var fillBackChecked = false
++    private var stillNear = 0L
 +    private val fillOn get() = prefs.b(PreferenceKeys.FUEL_AUTO_PRICE, true) && prefs.s(PreferenceKeys.FUEL_TYPE, "E10") != "EV" && FuelFinder.configured(prefs)
 +
 +    /** Every few seconds: are you at a petrol station, and have you been stopped there long enough to have filled up? */
@@ -295,20 +308,29 @@ index fd82893..bf346b2 100644
 +        // (the car screen's engine watches while it's there; a drive in demo mode doesn't count)
 +        if (!isCar || simMode != 0 || !fillOn) return
 +        val f = fix ?: return
-+        val here = withContext(Dispatchers.IO) {
-+            FuelFinder.stations(ctx).filter { Math.abs(it.pos.lat - f.pos.lat) < 0.001 && Math.abs(it.pos.lon - f.pos.lon) < 0.002 }
-+                .map { it to Geo.dist(it.pos, f.pos) }.filter { it.second < 60.0 }.minByOrNull { it.second }?.first
++        val near = withContext(Dispatchers.IO) {
++            FuelFinder.stations(ctx).filter { Math.abs(it.pos.lat - f.pos.lat) < 0.002 && Math.abs(it.pos.lon - f.pos.lon) < 0.004 }
++                .map { it to Geo.dist(it.pos, f.pos) }.filter { it.second < 150.0 }.minByOrNull { it.second }
 +        }
++        // (a station's own point can be its shop or its entrance, some way from the pump)
++        val here = near?.takeIf { it.second < 80.0 }?.first
++        val nowE = android.os.SystemClock.elapsedRealtime()
 +        var filled: String? = null
 +        if (!fillBackChecked) {
 +            fillBackChecked = true
 +            val left = prefs.s(PreferenceKeys.FUEL_LEFT_AT, "").split('|')
-+            if (left.size == 2) {
++            if (left.size == 3) {
 +                prefs.put(PreferenceKeys.FUEL_LEFT_AT, "")
-+                filled = fillWatch.back(left[0], here?.id, System.currentTimeMillis() - (left[1].toLongOrNull() ?: 0L))
++                filled = fillWatch.back(left[0], here?.id, System.currentTimeMillis() - (left[1].toLongOrNull() ?: 0L), left[2].toLongOrNull() ?: 0L, nowE)
 +            }
 +        }
-+        filled = filled ?: fillWatch.moved(here?.id, f.speed, android.os.SystemClock.elapsedRealtime())
++        filled = filled ?: fillWatch.moved(here?.id, f.speed, nowE)
++        // what it made of the last stop near a station, shown in Settings > Fuel: why a price was or wasn't taken from it
++        if (near == null || f.speed > 1.0) stillNear = 0L else if (stillNear == 0L) stillNear = nowE
++        if (near != null && stillNear > 0L && (nowE - stillNear > 45_000L || filled != null)) {
++            val mins = Math.max(nowE - stillNear, fillWatch.stoppedFor(nowE)) / 60_000L
++            prefs.put(PreferenceKeys.FUEL_STOP_NOTE, L.t("{0}, {1} m away, {2} min", near.first.name.ifBlank { near.first.brand }, Math.round(near.second), mins))
++        }
 +        if (filled == null || here == null) return
 +        val p = withContext(Dispatchers.IO) { FuelFinder.priceOf(ctx, here.id, prefs.s(PreferenceKeys.FUEL_TYPE, "E10")) } ?: return
 +        val pence = String.format(java.util.Locale.US, "%.1f", p.pence)
@@ -339,7 +361,7 @@ index fd82893..bf346b2 100644
 +    private fun leaveCar() {
 +        if (!isCar) return
 +        CarData.fuelPct = null; CarData.rangeM = null
-+        fillWatch.leaving()?.let { if (fillOn) prefs.put(PreferenceKeys.FUEL_LEFT_AT, "$it|${System.currentTimeMillis()}") }
++        fillWatch.leaving()?.let { if (fillOn) prefs.put(PreferenceKeys.FUEL_LEFT_AT, "$it|${System.currentTimeMillis()}|${fillWatch.stoppedFor(android.os.SystemClock.elapsedRealtime())}") }
 +        val t = haTrip()
 +        // (the phone's own screen carries the trip on, and tells the rest itself)
 +        if (!RouteSync.phoneOpen()) HaLink.tell(prefs, HaTrip(arrived = t.arrived, destination = if (t.arrived) t.destination else null, tripCost = if (t.arrived) t.tripCost else null,
@@ -349,7 +371,7 @@ index fd82893..bf346b2 100644
      /** How far you've really driven since this route started (by GPS, not the route's length). */
      val drivenThisRoute: Double get() = if (navStartMs > 0) max(0.0, tripDist - navStartDist) else 0.0
  
-@@ -7139,8 +7226,9 @@ class NavEngine(private val ctx: Context, val prefs: Prefs, val map: MapBinding)
+@@ -7139,8 +7236,9 @@ class NavEngine(private val ctx: Context, val prefs: Prefs, val map: MapBinding)
          val min = ((sec - r.created) / 60L).toInt().coerceAtLeast(0)
          val ago = when { min < 1 -> L.t("just now"); min < 60 -> L.t("{0} min ago", min); else -> L.t("{0} h ago", min / 60) }
          val from = if (r.source == "user") L.t("From another driver · {0}", ago) else ago
@@ -361,7 +383,7 @@ index fd82893..bf346b2 100644
              voteId = if (r.id in sharedVoted) "" else r.id, sub = from)
          speak(text, true)
      }
-@@ -8543,7 +8631,8 @@ class NavEngine(private val ctx: Context, val prefs: Prefs, val map: MapBinding)
+@@ -8543,7 +8641,8 @@ class NavEngine(private val ctx: Context, val prefs: Prefs, val map: MapBinding)
                  evPieceEnd()
                  navStartMs = 0L
                  arrivalMoment(a)
@@ -371,7 +393,7 @@ index fd82893..bf346b2 100644
              }
              arriveFlash = true
              scope.launch { delay(7000); arriveFlash = false }
-@@ -10639,10 +10728,22 @@ object CarDiag {
+@@ -10639,10 +10738,22 @@ object CarDiag {
      @Volatile var gps = ""
  }
  
@@ -395,10 +417,10 @@ index fd82893..bf346b2 100644
      const val CAR_SPEED = "com.google.android.gms.permission.CAR_SPEED"
      const val CAR_FUEL = "com.google.android.gms.permission.CAR_FUEL"
 diff --git a/app/src/main/kotlin/com/headunit/launcher/Prefs.kt b/app/src/main/kotlin/com/headunit/launcher/Prefs.kt
-index b1860f8..af6f57a 100644
+index b1860f8..3ffed33 100644
 --- a/app/src/main/kotlin/com/headunit/launcher/Prefs.kt
 +++ b/app/src/main/kotlin/com/headunit/launcher/Prefs.kt
-@@ -270,6 +270,18 @@ internal object PreferenceKeys {
+@@ -270,6 +270,19 @@ internal object PreferenceKeys {
      const val FORCESETUP = "forcesetup"
      const val FUELMPG = "fuelmpg"
      const val FUELPPL = "fuelppl"
@@ -406,6 +428,7 @@ index b1860f8..af6f57a 100644
 +    const val FUEL_AUTO_PRICE = "fuelautoprice"
 +    const val FUEL_LAST_FILL = "fuellastfill"
 +    const val FUEL_LEFT_AT = "fuelleftat"
++    const val FUEL_STOP_NOTE = "fuelstopnote"
 +    /** Economy from the car's own fuel level and range, the tank it's worked out with (litres), and what the car last shared. */
 +    const val CAR_MPG_ON = "carmpgon"
 +    const val CAR_MPG = "carmpg"
@@ -417,7 +440,7 @@ index b1860f8..af6f57a 100644
      /** The fuel (or charging) the trip has really cost so far, on the trip card, and its total when you arrive (ZarulOfficial #316). */
      const val LIVE_FUEL = "livefuel"
      const val FURNITURE3D = "furniture3d"
-@@ -624,7 +636,7 @@ class Prefs(ctx: Context) {
+@@ -624,7 +637,7 @@ class Prefs(ctx: Context) {
          /** Kept in the small, often-written file (see spOften). */
          val OFTEN_KEYS = setOf(PreferenceKeys.RESUME)
          /** The API keys: only in a backup when asked for (and an old Mapbox token, which an old backup can bring back). */
@@ -1037,10 +1060,10 @@ index ce23c75..0d89873 100644
      SettingRef("API key", "Needed for online routes, accurate address search, live traffic and sharp satellite", "Map accounts", 16),
      SettingRef("Feedback or a problem", "Send a bug report or an idea, with the app version and your unit", "Feedback", 17),
 diff --git a/app/src/main/kotlin/com/headunit/launcher/ui/SettingsScreen.kt b/app/src/main/kotlin/com/headunit/launcher/ui/SettingsScreen.kt
-index da3319b..10b512c 100644
+index da3319b..e98cdc0 100644
 --- a/app/src/main/kotlin/com/headunit/launcher/ui/SettingsScreen.kt
 +++ b/app/src/main/kotlin/com/headunit/launcher/ui/SettingsScreen.kt
-@@ -1471,6 +1471,21 @@ private fun FuelSection(prefs: Prefs, engine: NavEngine) {
+@@ -1471,6 +1471,23 @@ private fun FuelSection(prefs: Prefs, engine: NavEngine) {
          val sym = try { cur.getSymbol(java.util.Locale.getDefault()) } catch (e: Exception) { cur.currencyCode }
          SFieldItem(if (!small) L.t("Fuel price per litre ({0})", sym) else if (mi) L.t("Fuel price (pence per litre)") else L.t("Fuel price (cents per litre)"), prefs.s(PreferenceKeys.FUELPPL, ""), placeholder = if (small) L.t("e.g. 139.9") else "", number = true) { s -> prefs.put(PreferenceKeys.FUELPPL, s.filter { it.isDigit() || it == '.' || it == ',' }.take(6)) }
      }
@@ -1049,6 +1072,8 @@ index da3319b..10b512c 100644
 +            SToggle(prefs, L.t("Set the price when I fill up"), PreferenceKeys.FUEL_AUTO_PRICE, true, L.t("After stopping at a petrol station for a couple of minutes with Android Auto, its price for your fuel becomes the fuel price above"))
 +            val last = prefs.s(PreferenceKeys.FUEL_LAST_FILL, "")
 +            if (last.isNotBlank()) SNote(L.t("Last fill-up: {0}", last))
++            val stop = prefs.s(PreferenceKeys.FUEL_STOP_NOTE, "")
++            if (stop.isNotBlank()) SNote(L.t("Last stop near a petrol station: {0}", stop))
 +        }
 +        SGroup(L.t("Economy from your car")) {
 +            SToggle(prefs, L.t("Use the car's own economy"), PreferenceKeys.CAR_MPG_ON, true, L.t("Worked out from the car's fuel level and range, if it shares them with Android Auto. It's used instead of the figure you typed"))
@@ -1062,7 +1087,7 @@ index da3319b..10b512c 100644
      EvLearnedGroup(prefs, engine)
      // (ZarulOfficial #316)
      SGroup(L.t("Live fuel cost")) {
-@@ -1863,6 +1878,7 @@ private fun KeysSection(prefs: Prefs, engine: NavEngine) {
+@@ -1863,6 +1880,7 @@ private fun KeysSection(prefs: Prefs, engine: NavEngine) {
              if (st.isNotBlank()) SNote(st)
          }
      }
@@ -1070,7 +1095,7 @@ index da3319b..10b512c 100644
      // Horizon Maps on Play: the keys are the app's own (Plus) or not needed (the free OpenStreetMap version), so there's nothing to paste
      if (com.headunit.launcher.Plus.offered) {
          SGroup(L.t("Map accounts")) {
-@@ -1878,6 +1894,40 @@ private fun KeysSection(prefs: Prefs, engine: NavEngine) {
+@@ -1878,6 +1896,40 @@ private fun KeysSection(prefs: Prefs, engine: NavEngine) {
      }
  }
  
@@ -1137,10 +1162,10 @@ index 0000000..0b55c5f
 +</vector>
 diff --git a/app/src/test/kotlin/com/headunit/launcher/HaLinkTest.kt b/app/src/test/kotlin/com/headunit/launcher/HaLinkTest.kt
 new file mode 100644
-index 0000000..0a932ea
+index 0000000..37cae53
 --- /dev/null
 +++ b/app/src/test/kotlin/com/headunit/launcher/HaLinkTest.kt
-@@ -0,0 +1,71 @@
+@@ -0,0 +1,81 @@
 +package com.headunit.launcher
 +
 +import org.json.JSONObject
@@ -1200,10 +1225,20 @@ index 0000000..0a932ea
 +    @Test fun fillUpWithTheCarScreenOff() {
 +        val w = FillWatch(); w.moved("s", 0.0, 1_000)
 +        assertEquals("s", w.leaving())
-+        assertEquals("s", FillWatch().back("s", "s", 300_000)); assertNull(FillWatch().back("s", "s", 30_000))
-+        assertNull(FillWatch().back("s", "t", 300_000)); assertNull(FillWatch().back("s", "s", 5 * 3_600_000L)); assertNull(FillWatch().back(null, null, 300_000))
-+        val b = FillWatch(); b.back("s", "s", 300_000)
++        assertEquals("s", FillWatch().back("s", "s", 300_000, 0, 1)); assertNull(FillWatch().back("s", "s", 30_000, 0, 1))
++        assertNull(FillWatch().back("s", "t", 300_000, 0, 1)); assertNull(FillWatch().back("s", "s", 5 * 3_600_000L, 0, 1)); assertNull(FillWatch().back(null, null, 300_000, 0, 1))
++        val b = FillWatch(); b.back("s", "s", 300_000, 0, 1)
 +        assertNull(b.moved("s", 0.0, 1_000)); assertNull(b.moved("s", 0.0, 200_000))
++    }
++
++    /** 27 December: stopped 89 s, the car screen off for 39 s, then about 100 s more. Each part is under two minutes, the stop isn't. */
++    @Test fun aStopSplitByTheCarScreenGoingOffIsOneStop() {
++        val a = FillWatch(); a.moved("s", 0.0, 1_000); a.moved("s", 0.0, 90_000)
++        assertEquals(89_000L, a.stoppedFor(90_000))
++        assertEquals("s", FillWatch().back(a.leaving(), "s", 39_000, a.stoppedFor(90_000), 500_000))
++        // shorter so far: the rest is waited for, and it counts once
++        val c = FillWatch(); assertNull(c.back("s", "s", 39_000, 30_000, 500_000))
++        assertNull(c.moved("s", 0.0, 540_000)); assertEquals("s", c.moved("s", 0.0, 552_000)); assertNull(c.moved("s", 0.0, 700_000))
 +    }
 +
 +    @Test fun economyFromTheCar() {
