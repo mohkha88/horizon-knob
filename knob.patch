@@ -52,7 +52,7 @@ index 0000000..1777adb
 +}
 diff --git a/app/src/main/kotlin/com/headunit/launcher/HaLink.kt b/app/src/main/kotlin/com/headunit/launcher/HaLink.kt
 new file mode 100644
-index 0000000..d03f1bf
+index 0000000..195a0ee
 --- /dev/null
 +++ b/app/src/main/kotlin/com/headunit/launcher/HaLink.kt
 @@ -0,0 +1,233 @@
@@ -163,9 +163,9 @@ index 0000000..d03f1bf
 +
 +    /** Registers this app with Home Assistant (blocking: off the main thread). Throws, in words for the settings page, when it can't. */
 +    fun connect(prefs: Prefs, typedUrl: String, token: String) {
-+        val base = HaData.cleanUrl(typedUrl) ?: throw IllegalArgumentException(L.t("Use your secure address, starting with https://"))
++        val base = HaData.cleanUrl(typedUrl) ?: throw IllegalArgumentException(L.own("Use your secure address, starting with https://"))
 +        val key = token.trim()
-+        require(key.isNotBlank() && key.none { it.isWhitespace() }) { L.t("Paste a long-lived access token") }
++        require(key.isNotBlank() && key.none { it.isWhitespace() }) { L.own("Paste a long-lived access token") }
 +        var device = prefs.s(PreferenceKeys.HA_DEVICE, "")
 +        if (device.isBlank()) { device = java.util.UUID.randomUUID().toString(); prefs.put(PreferenceKeys.HA_DEVICE, device) }
 +        val body = JSONObject().put("device_id", device).put("app_id", "horizon_nav_dial").put("app_name", "Horizon Nav")
@@ -174,12 +174,12 @@ index 0000000..d03f1bf
 +            .put("supports_encryption", false)
 +        val r = Http.request("$base/api/mobile_app/registrations", "POST", body.toString(), "application/json", mapOf("Authorization" to "Bearer $key"))
 +        if (!r.ok) throw java.io.IOException(when (r.code) {
-+            401, 403 -> L.t("Home Assistant refused the token")
-+            404 -> L.t("Home Assistant's Mobile App integration isn't loaded")
++            401, 403 -> L.own("Home Assistant refused the token")
++            404 -> L.own("Home Assistant's Mobile App integration isn't loaded")
 +            else -> "HTTP ${r.code}"
 +        })
 +        val hooks = try { HaData.hooks(base, JSONObject(r.body)) } catch (e: org.json.JSONException) { emptyList() }
-+        if (hooks.isEmpty()) throw java.io.IOException(L.t("That address didn't answer like Home Assistant"))
++        if (hooks.isEmpty()) throw java.io.IOException(L.own("That address didn't answer like Home Assistant"))
 +        synchronized(told) { told.clear() }
 +        failedAt = 0L; sentAt = 0L
 +        prefs.put(PreferenceKeys.HA_HOOKS, hooks.joinToString("\n"))
@@ -215,15 +215,15 @@ index 0000000..d03f1bf
 +                }
 +                synchronized(told) { changed.forEach { told[it.id] = it.state } }
 +                sentAt = android.os.SystemClock.elapsedRealtime(); failedAt = 0L
-+                status = L.t("Last sent {0}", Clock.hm(System.currentTimeMillis()))
++                status = L.own("Last sent {0}", Clock.hm(System.currentTimeMillis()))
 +            } catch (e: Gone) {
 +                prefs.put(PreferenceKeys.HA_HOOKS, "")
 +                synchronized(told) { told.clear() }
-+                status = L.t("Removed in Home Assistant: connect again to use it")
++                status = L.own("Removed in Home Assistant: connect again to use it")
 +            } catch (e: Exception) {
 +                failedAt = android.os.SystemClock.elapsedRealtime()
 +                // (never the address: it's private, so it isn't in the app's own error log either)
-+                status = L.t("Couldn't reach Home Assistant. It keeps trying")
++                status = L.own("Couldn't reach Home Assistant. It keeps trying")
 +            } finally { sending = false }
 +        }
 +    }
@@ -328,11 +328,25 @@ index 250f367..13848ba 100644
          } catch (e: IOException) {
              NetHealth.note(e, what)
              throw e
+diff --git a/app/src/main/kotlin/com/headunit/launcher/I18n.kt b/app/src/main/kotlin/com/headunit/launcher/I18n.kt
+index b083ae1..b624204 100644
+--- a/app/src/main/kotlin/com/headunit/launcher/I18n.kt
++++ b/app/src/main/kotlin/com/headunit/launcher/I18n.kt
+@@ -136,6 +136,9 @@ object L {
+         return out
+     }
+ 
++    /** The words of this personal build's own features, which are only in English: the translations check covers the app's own. */
++    fun own(text: String, vararg args: Any?): String = t(text, *args)
++
+     /**
+      * A spoken command in Dutch, German, French or Spanish, with its key words turned into the English ones the voice commands
+      * look for ("naar huis" becomes "go home", "nächste Tankstelle" becomes "find fuel"). English is returned as it is.
 diff --git a/app/src/main/kotlin/com/headunit/launcher/NavEngine.kt b/app/src/main/kotlin/com/headunit/launcher/NavEngine.kt
-index fd82893..28d1a9d 100644
+index 078be9f..027e488 100644
 --- a/app/src/main/kotlin/com/headunit/launcher/NavEngine.kt
 +++ b/app/src/main/kotlin/com/headunit/launcher/NavEngine.kt
-@@ -622,6 +622,16 @@ class NavEngine(private val ctx: Context, val prefs: Prefs, val map: MapBinding)
+@@ -647,6 +647,16 @@ class NavEngine(private val ctx: Context, val prefs: Prefs, val map: MapBinding)
          Overpass.fileWays = { p, hd -> LimitFiles.waysNear(ctx, p, hd) }
          // the phone and car screens share the trip (joined a moment after start, once this engine is fully set up)
          scope.launch { delay(1500); RouteSync.register(this@NavEngine) }
@@ -349,7 +363,7 @@ index fd82893..28d1a9d 100644
          // a place sent from your phone (Settings > Places & trips): looked for shortly after starting, then every minute
          scope.launch {
              delay(6000)
-@@ -986,6 +996,7 @@ class NavEngine(private val ctx: Context, val prefs: Prefs, val map: MapBinding)
+@@ -1013,6 +1023,7 @@ class NavEngine(private val ctx: Context, val prefs: Prefs, val map: MapBinding)
      fun shutdown() {
          // (first: the glide runs on the screen's own refresh, not in the scope cancelled below, so it has to be told, #734)
          closed = true
@@ -357,7 +371,7 @@ index fd82893..28d1a9d 100644
          RouteSync.unregister(this)
          stopLocation(); simJob?.cancel(); tts?.shutdown(); try { clearVia() } catch (e: Exception) { }
          // everything this engine had running (its timers and lookups) stops with it: the car screen makes a new
-@@ -1670,10 +1681,13 @@ class NavEngine(private val ctx: Context, val prefs: Prefs, val map: MapBinding)
+@@ -1738,10 +1749,13 @@ class NavEngine(private val ctx: Context, val prefs: Prefs, val map: MapBinding)
          // Keep collecting genuine GPS while the demo owns the displayed position. Do not feed it
          // through onPosition(), which would compete with the simulated vehicle.
          if (simMode != 0) return
@@ -372,7 +386,7 @@ index fd82893..28d1a9d 100644
          if (speed > tripMax) tripMax = speed
          try { evLearnTick(l, cur, speed, now) } catch (e: Exception) { }
          val firstFix = fix == null
-@@ -1889,12 +1903,164 @@ class NavEngine(private val ctx: Context, val prefs: Prefs, val map: MapBinding)
+@@ -1957,12 +1971,164 @@ class NavEngine(private val ctx: Context, val prefs: Prefs, val map: MapBinding)
      /** Switched on, and the economy and price set (Settings › Fuel), so there's something to work it out from. */
      fun liveFuelOn(): Boolean = prefs.b(PreferenceKeys.LIVE_FUEL, false) && fuelCostOf(1000.0) != null
      /** The fuel (or charging) for [metres] of driving, from the economy and pump price in Settings, or null if they're not set. */
@@ -407,7 +421,7 @@ index fd82893..28d1a9d 100644
 +    fun onCarFuel(pct: Double?, range: Double?) {
 +        CarData.fuelPct = pct; CarData.rangeM = range
 +        if (pct == null && range == null) return
-+        val seen = listOfNotNull(pct?.let { L.t("Fuel {0}%", Math.round(it)) }, range?.let { L.t("range {0} miles", Math.round(it / 1609.344)) }).joinToString(", ")
++        val seen = listOfNotNull(pct?.let { L.own("Fuel {0}%", Math.round(it)) }, range?.let { L.own("range {0} miles", Math.round(it / 1609.344)) }).joinToString(", ")
 +        if (seen != prefs.s(PreferenceKeys.CAR_FUEL_SEEN, "")) prefs.put(PreferenceKeys.CAR_FUEL_SEEN, seen)
 +        mpgFromCar(pct, range, prefs.s(PreferenceKeys.TANK_LITRES, "").toDoubleOrNull())?.let {
 +            val t = String.format(java.util.Locale.US, "%.1f", it)
@@ -447,8 +461,8 @@ index fd82893..28d1a9d 100644
 +        if (before != null && before <= s.ms + 0.3) return
 +        if (!nhSaid.add(Math.round(s.off / 500.0) * 1000 + Math.round(s.ms))) return
 +        val n = Math.round(s.ms * (if (imperial) 2.23694 else 3.6)).toInt()
-+        raiseAlert("incident", L.t("Temporary limit {0} in {1}", n, Geo.fmtDist(s.off - at, imperial)), 7000)
-+        if (prefs.b(PreferenceKeys.LIMIT_SOUNDS, true)) speak(L.t("Temporary {0} limit in {1}", n, Geo.spoken(s.off - at, imperial)), true)
++        raiseAlert("incident", L.own("Temporary limit {0} in {1}", n, Geo.fmtDist(s.off - at, imperial)), 7000)
++        if (prefs.b(PreferenceKeys.LIMIT_SOUNDS, true)) speak(L.own("Temporary {0} limit in {1}", n, Geo.spoken(s.off - at, imperial)), true)
 +    }
 +    /**
 +     * A lane closure on a motorway that National Highways' own complete, recent list doesn't have within half a mile: it stays on
@@ -494,14 +508,14 @@ index fd82893..28d1a9d 100644
 +        if (near == null || f.speed > 1.0) stillNear = 0L else if (stillNear == 0L) stillNear = nowE
 +        if (near != null && stillNear > 0L && (nowE - stillNear > 45_000L || filled != null)) {
 +            val mins = Math.max(nowE - stillNear, fillWatch.stoppedFor(nowE)) / 60_000L
-+            prefs.put(PreferenceKeys.FUEL_STOP_NOTE, L.t("{0}, {1} m away, {2} min", near.first.name.ifBlank { near.first.brand }, Math.round(near.second), mins))
++            prefs.put(PreferenceKeys.FUEL_STOP_NOTE, L.own("{0}, {1} m away, {2} min", near.first.name.ifBlank { near.first.brand }, Math.round(near.second), mins))
 +        }
 +        if (filled == null || here == null) return
 +        val p = withContext(Dispatchers.IO) { FuelFinder.priceOf(ctx, here.id, prefs.s(PreferenceKeys.FUEL_TYPE, "E10")) } ?: return
 +        val pence = String.format(java.util.Locale.US, "%.1f", p.pence)
 +        prefs.put(PreferenceKeys.FUELPPL, pence)
 +        prefs.put(PreferenceKeys.FUEL_LAST_FILL, here.name.ifBlank { here.brand } + ", " + java.text.SimpleDateFormat("d MMM", java.util.Locale.UK).format(java.util.Date()))
-+        toast(L.t("Fuel price set to {0}p ({1})", pence, here.name.ifBlank { here.brand }), 7000)
++        toast(L.own("Fuel price set to {0}p ({1})", pence, here.name.ifBlank { here.brand }), 7000)
 +    }
 +
 +    private fun haTrip(): HaTrip {
@@ -539,16 +553,16 @@ index fd82893..28d1a9d 100644
      /** How far you've really driven since this route started (by GPS, not the route's length). */
      val drivenThisRoute: Double get() = if (navStartMs > 0) max(0.0, tripDist - navStartDist) else 0.0
  
-@@ -3950,7 +4116,7 @@ class NavEngine(private val ctx: Context, val prefs: Prefs, val map: MapBinding)
+@@ -4184,7 +4350,7 @@ class NavEngine(private val ctx: Context, val prefs: Prefs, val map: MapBinding)
          // the other screen (phone or car) follows onto the same trip
-         dest?.let { d -> try { RouteSync.started(this, d, via) } catch (e: Exception) { } }
+         if (!trying) dest?.let { d -> try { RouteSync.started(this, d, via) } catch (e: Exception) { } }
          said.clear(); lastIdx = 0; initialRouteSnapPending = true; zoomOffset = 0.0
 -        navStartMs = System.currentTimeMillis(); navStartDist = tripDist
 +        navStartMs = System.currentTimeMillis(); navStartDist = tripDist; navStartFuel = fuelMeter.litres
          try { startDriven() } catch (e: Exception) { }
          lastFasterCheck = System.currentTimeMillis(); faster = null; lastTrafficAt = 0L
-         dest?.let { d -> prefs.put(PreferenceKeys.RESUME, org.json.JSONObject().put("n", d.name).put("s", d.sub).put("la", d.pos.lat).put("lo", d.pos.lon).put("t", System.currentTimeMillis()).toString()) }
-@@ -4485,7 +4651,7 @@ class NavEngine(private val ctx: Context, val prefs: Prefs, val map: MapBinding)
+         if (!trying) dest?.let { d -> prefs.put(PreferenceKeys.RESUME, org.json.JSONObject().put("n", d.name).put("s", d.sub).put("la", d.pos.lat).put("lo", d.pos.lon).put("t", System.currentTimeMillis()).toString()) }
+@@ -4722,7 +4888,7 @@ class NavEngine(private val ctx: Context, val prefs: Prefs, val map: MapBinding)
      /** While navigating a TomTom route: the posted limit for exactly where you are on it, updated with every GPS fix. */
      private fun applyRouteLimit(r: Route, prog: Double, p: Fix) {
          if (!limitsOn()) return
@@ -557,7 +571,7 @@ index fd82893..28d1a9d 100644
          // a few metres ahead, to make up for the GPS being about a second behind. On the car screen more: the car's position comes
          // every second or two and the picture is a moment late reaching the screen, so the new limit showed well after the sign (timblr1989, #494)
          val lead = if (isCar) 1.5 + min(carGapMs / 2000.0, 1.5) - 0.4 else 0.4
-@@ -4547,7 +4713,7 @@ class NavEngine(private val ctx: Context, val prefs: Prefs, val map: MapBinding)
+@@ -4784,7 +4950,7 @@ class NavEngine(private val ctx: Context, val prefs: Prefs, val map: MapBinding)
          showNextLimit(r, at, nx, secs, osm)
          routeLimitAt = System.currentTimeMillis(); routeLimitShown = true
          pendHits = 0; pendLimit = -2.0
@@ -566,10 +580,10 @@ index fd82893..28d1a9d 100644
          checkLimitChange(hit.ms, false)
          limitOkAt = routeLimitAt; limitOkPos = p.pos
      }
-@@ -7139,8 +7305,9 @@ class NavEngine(private val ctx: Context, val prefs: Prefs, val map: MapBinding)
+@@ -7404,8 +7570,9 @@ class NavEngine(private val ctx: Context, val prefs: Prefs, val map: MapBinding)
          val min = ((sec - r.created) / 60L).toInt().coerceAtLeast(0)
          val ago = when { min < 1 -> L.t("just now"); min < 60 -> L.t("{0} min ago", min); else -> L.t("{0} h ago", min / 60) }
-         val from = if (r.source == "user") L.t("From another driver · {0}", ago) else ago
+         val from = when (r.source) { "user" -> L.t("From Horizon · {0}", ago); "pusula" -> L.t("From Pusula Maps · {0}", ago); else -> ago }
 -        // (shown 9 s rather than 5, to leave time for the buttons; a report you've already voted on gets none)
 -        raiseAlert(if (kind == "mobilecam") "camera" else if (kind == "traffic") "jam" else "report", text, 9000, force = true,
 +        // (shown 9 s rather than 5, to leave time for the buttons; a report you've already voted on gets none. 15 s on a car with a
@@ -578,16 +592,18 @@ index fd82893..28d1a9d 100644
              voteId = if (r.id in sharedVoted) "" else r.id, sub = from)
          speak(text, true)
      }
-@@ -7732,7 +7899,7 @@ class NavEngine(private val ctx: Context, val prefs: Prefs, val map: MapBinding)
+@@ -8011,7 +8178,9 @@ class NavEngine(private val ctx: Context, val prefs: Prefs, val map: MapBinding)
          val worksOn = prefs.b("roadworkswarn", true)
          // "Police warnings" off: the traffic service's "Police directing traffic" gives no line, pop-up or voice (desko1973, #569)
          val policeOn = prefs.b(PreferenceKeys.POLICE_WARN, true)
--        val next = incMatches.filter { it.second > progress - 30 && (worksOn || !it.first.cat.contains("work", true)) && (policeOn || !isPolice(it.first)) }.minByOrNull { it.second }
-+        val next = incMatches.filter { it.second > progress - 30 && (worksOn || !it.first.cat.contains("work", true)) && (policeOn || !isPolice(it.first)) && !laneClosureInDoubt(it.first, it.second, r) }.minByOrNull { it.second }
-         if (next == null) { incidentAhead = null; return }
-         val d = max(0.0, next.second - progress)
-         if (d > 15_000) { incidentAhead = null; return }
-@@ -8530,7 +8697,7 @@ class NavEngine(private val ctx: Context, val prefs: Prefs, val map: MapBinding)
+-        val list = holdUps.filter { (worksOn || !it.inc.cat.contains("work", true)) && (policeOn || !isPolice(it.inc)) && !it.over(progress) }
++        val list = holdUps.filter { (worksOn || !it.inc.cat.contains("work", true)) && (policeOn || !isPolice(it.inc)) && !it.over(progress) &&
++            // (one made of several pieces is still announced if National Highways has any of them)
++            !incMatches.filter { m -> m.inc.id in it.ids }.let { ms -> ms.isNotEmpty() && ms.all { m -> laneClosureInDoubt(m.inc, m.start, r) } } }
+         val how = prefs.s(PreferenceKeys.HOLDUP_WARN, "normal"); val speed = fix?.speed ?: 0.0
+         val show = HoldUps.shown(list, progress, max(HoldUps.firstAt("normal", imperial), speed * 60.0))
+         incidentAhead = show?.let { h -> val left = if (h.inside(progress)) h.end - progress else null; IncidentAhead(h.label, max(0.0, h.start - progress), h.delaySec, left) }
+@@ -8824,7 +8993,7 @@ class NavEngine(private val ctx: Context, val prefs: Prefs, val map: MapBinding)
                  val secsT = (System.currentTimeMillis() - navStartMs) / 1000.0
                  val dd = max(0.0, tripDist - navStartDist)
                  val sideA = try { arrivalSide(r, r.steps.lastOrNull()?.maneuver ?: "") } catch (e: Exception) { "" }
@@ -596,7 +612,7 @@ index fd82893..28d1a9d 100644
                  try { finishDriven(dest?.name ?: L.t("Destination")) } catch (e: Exception) { }
                  // how long it really took, for next time ([JourneyTimes]; offline routes, real drives only)
                  val tf = tripFrom; val td = dest?.pos
-@@ -8543,7 +8710,8 @@ class NavEngine(private val ctx: Context, val prefs: Prefs, val map: MapBinding)
+@@ -8837,7 +9006,8 @@ class NavEngine(private val ctx: Context, val prefs: Prefs, val map: MapBinding)
                  evPieceEnd()
                  navStartMs = 0L
                  arrivalMoment(a)
@@ -606,7 +622,7 @@ index fd82893..28d1a9d 100644
              }
              arriveFlash = true
              scope.launch { delay(7000); arriveFlash = false }
-@@ -10639,10 +10807,22 @@ object CarDiag {
+@@ -11107,10 +11277,22 @@ object CarDiag {
      @Volatile var gps = ""
  }
  
@@ -631,7 +647,7 @@ index fd82893..28d1a9d 100644
      const val CAR_FUEL = "com.google.android.gms.permission.CAR_FUEL"
 diff --git a/app/src/main/kotlin/com/headunit/launcher/NhRoads.kt b/app/src/main/kotlin/com/headunit/launcher/NhRoads.kt
 new file mode 100644
-index 0000000..7b9a157
+index 0000000..e3e66a9
 --- /dev/null
 +++ b/app/src/main/kotlin/com/headunit/launcher/NhRoads.kt
 @@ -0,0 +1,335 @@
@@ -920,7 +936,7 @@ index 0000000..7b9a157
 +        if (holdUntil > System.currentTimeMillis()) return
 +        val now = System.currentTimeMillis()
 +        val at = feeds.filter { it.speed }.maxOf { it.at }
-+        if (at > 0L) status = L.t("Updated {0}: {1} temporary limits in force in England, {2} not confirmed yet", Clock.hm(at), limits(now).map { it.id }.distinct().size, feeds.filter { it.speed }.sumOf { it.waiting })
++        if (at > 0L) status = L.own("Updated {0}: {1} temporary limits in force in England, {2} not confirmed yet", Clock.hm(at), limits(now).map { it.id }.distinct().size, feeds.filter { it.speed }.sumOf { it.waiting })
 +    }
 +
 +    /** One list, all its pages. False: stop asking for now (the key is refused, or too many requests). */
@@ -941,11 +957,11 @@ index 0000000..7b9a157
 +                val p = NhData.read(r.body, f.planned, f.speed, now); got += p.areas; if (f.speed) later += p.later; waiting += p.unconfirmed; pages++
 +                url = NhData.next(r.next, url)
 +            }
-+        } catch (e: Exception) { status = L.t("Couldn't reach National Highways. It keeps trying"); return true } catch (e: OutOfMemoryError) { return true }
++        } catch (e: Exception) { status = L.own("Couldn't reach National Highways. It keeps trying"); return true } catch (e: OutOfMemoryError) { return true }
 +        f.whole = url == null; f.areas = got; f.later = later; f.waiting = waiting; f.at = System.currentTimeMillis(); version++
 +        return true
 +    }
-+    private fun refused(f: Feed) = L.t("National Highways refused the key for {0}", if (f.speed) "Speed Managed Areas" else "Road and Lane Closures")
++    private fun refused(f: Feed) = L.own("National Highways refused the key for {0}", if (f.speed) "Speed Managed Areas" else "Road and Lane Closures")
 +
 +    /** Ten requests a minute are allowed, so they're kept 6.5 seconds apart. */
 +    private fun ask(url: String, key: String): Http.Reply {
@@ -962,19 +978,19 @@ index 0000000..7b9a157
 +        val utc = java.time.format.DateTimeFormatter.ofPattern("yyyy-MM-dd'T'HH:mm:ss").withZone(java.time.ZoneOffset.UTC)
 +        fun t(ms: Long) = utc.format(java.time.Instant.ofEpochMilli(ms))
 +        for (f in listOf(feeds[1], feeds[2])) {
-+            val r = try { ask(BASE + f.path + "&startDateTime=" + t(now - 24 * 3_600_000L) + "&endDateTime=" + t(now + 2 * 3_600_000L), key.trim()) } catch (e: Exception) { return L.t("Couldn't reach National Highways") }
++            val r = try { ask(BASE + f.path + "&startDateTime=" + t(now - 24 * 3_600_000L) + "&endDateTime=" + t(now + 2 * 3_600_000L), key.trim()) } catch (e: Exception) { return L.own("Couldn't reach National Highways") }
 +            if (r.code == 401 || r.code == 403) bad += refused(f)
 +            else if (!r.ok) bad += "HTTP ${r.code}"
-+            else try { NhData.read(r.body, f.planned, f.speed, now) } catch (e: Exception) { bad += L.t("National Highways' answer couldn't be read") }
++            else try { NhData.read(r.body, f.planned, f.speed, now) } catch (e: Exception) { bad += L.own("National Highways' answer couldn't be read") }
 +        }
-+        return if (bad.isEmpty()) L.t("The key works for both lists") else bad.distinct().joinToString(". ")
++        return if (bad.isEmpty()) L.own("The key works for both lists") else bad.distinct().joinToString(". ")
 +    }
 +}
 diff --git a/app/src/main/kotlin/com/headunit/launcher/Prefs.kt b/app/src/main/kotlin/com/headunit/launcher/Prefs.kt
-index b1860f8..51aa476 100644
+index 39b9265..2ff6a34 100644
 --- a/app/src/main/kotlin/com/headunit/launcher/Prefs.kt
 +++ b/app/src/main/kotlin/com/headunit/launcher/Prefs.kt
-@@ -270,6 +270,29 @@ internal object PreferenceKeys {
+@@ -279,6 +279,29 @@ internal object PreferenceKeys {
      const val FORCESETUP = "forcesetup"
      const val FUELMPG = "fuelmpg"
      const val FUELPPL = "fuelppl"
@@ -1004,7 +1020,7 @@ index b1860f8..51aa476 100644
      /** The fuel (or charging) the trip has really cost so far, on the trip card, and its total when you arrive (ZarulOfficial #316). */
      const val LIVE_FUEL = "livefuel"
      const val FURNITURE3D = "furniture3d"
-@@ -624,7 +647,7 @@ class Prefs(ctx: Context) {
+@@ -660,7 +683,7 @@ class Prefs(ctx: Context) {
          /** Kept in the small, often-written file (see spOften). */
          val OFTEN_KEYS = setOf(PreferenceKeys.RESUME)
          /** The API keys: only in a backup when asked for (and an old Mapbox token, which an old backup can bring back). */
@@ -1025,10 +1041,10 @@ index 9cbc4a4..403e042 100644
      fun carConnected(): Boolean = synchronized(engines) { engines.any { it.isCar } }
  }
 diff --git a/app/src/main/kotlin/com/headunit/launcher/car/CarNav.kt b/app/src/main/kotlin/com/headunit/launcher/car/CarNav.kt
-index a3d5d0b..621a6ed 100644
+index 778dae4..bb33859 100644
 --- a/app/src/main/kotlin/com/headunit/launcher/car/CarNav.kt
 +++ b/app/src/main/kotlin/com/headunit/launcher/car/CarNav.kt
-@@ -83,6 +83,13 @@ import com.headunit.launcher.R
+@@ -85,6 +85,13 @@ import com.headunit.launcher.R
  import com.headunit.launcher.TurnInfo
  import java.util.TimeZone
  
@@ -1042,7 +1058,7 @@ index a3d5d0b..621a6ed 100644
  /**
   * Horizon Nav on Android Auto. Android Auto connects to this service when the phone is plugged into the car; the car screen shows
   * the map (drawn by the app onto a surface Android Auto hands over) under Google's navigation layout: the turn card, the arrival
-@@ -161,7 +168,14 @@ class CarNavSession : Session() {
+@@ -163,7 +170,14 @@ class CarNavSession : Session() {
          } catch (e: Exception) { android.util.Log.w("CarNav", "Car speed unavailable; using GPS speed", e) }
          if (carEnergyListener == null && granted(com.headunit.launcher.CarData.CAR_FUEL)) try {
              val l = OnCarDataAvailableListener<EnergyLevel> { data ->
@@ -1058,7 +1074,7 @@ index a3d5d0b..621a6ed 100644
                  pick(data.batteryPercent) { pct ->
                      val first = com.headunit.launcher.CarData.soc == null
                      com.headunit.launcher.CarData.soc = pct?.let { Math.round(it).coerceIn(0, 100) }
-@@ -220,7 +234,7 @@ class CarNavSession : Session() {
+@@ -222,7 +236,7 @@ class CarNavSession : Session() {
                  // "navigate to …" while a route is being driven, on a car that passes taps on: asked about on the map (Add as a
                  // stop / Go here instead) rather than throwing the trip away. The Assistant offers to add it as a stop, and
                  // then sends the same plain "navigate" as for a new destination, so the app can't tell which was meant
@@ -1067,16 +1083,25 @@ index a3d5d0b..621a6ed 100644
                  // (the route choice waits for a tap: hands-free there is no time to pick before a countdown starts the first route)
                  if (!asStop) e.voiceAsked()
                  android.util.Log.i("CarNav", "navigate intent: $raw stop=${t?.addStop} driving=${e.driving()} ask=$ask coords=${p != null}")
-@@ -349,7 +363,7 @@ class CarNavSession : Session() {
-         // the settings card over the map on cars that pass taps on to the app; Android Auto's own list on the others (a rotary
+@@ -370,7 +384,7 @@ class CarNavSession : Session() {
+             // list on the others, and always in the Google Play edition)
+             override fun nearby(kind: String) {
+                 val e = holder.engine
+-                if (!playCar && e != null && com.headunit.launcher.ui.CarPlaces.takes(kind) && Prefs(carContext.applicationContext).b(PreferenceKeys.CAR_TAPS_SEEN, false)) {
++                if (!playCar && e != null && com.headunit.launcher.ui.CarPlaces.takes(kind) && !knobCar(e.prefs)) {
+                     com.headunit.launcher.ui.CarSearch.open = false; com.headunit.launcher.ui.CarStops.open = false; com.headunit.launcher.ui.CarSettingsCard.open = false
+                     e.here = null; e.nearbySort = "detour"; e.loadNearby(kind, false)
+                     com.headunit.launcher.ui.CarPlaces.open = true; screen.invalidate()
+@@ -386,7 +400,7 @@ class CarNavSession : Session() {
          // knob can only reach Android Auto's screens)
          screen.openSettings = {
+             closePlaces()
 -            if (!playCar && Prefs(carContext.applicationContext).b(PreferenceKeys.CAR_TAPS_SEEN, false)) {
 +            if (!playCar && !knobCar(Prefs(carContext.applicationContext))) {
                  com.headunit.launcher.ui.CarSearch.open = false; com.headunit.launcher.ui.CarSettingsCard.open = true; screen.invalidate()
              } else screen.screenManager.push(CarSettingsScreen(carContext, holder) { applyTheme() })
          }
-@@ -795,6 +809,13 @@ class CarComposeOwner : androidx.lifecycle.LifecycleOwner, androidx.savedstate.S
+@@ -870,6 +884,13 @@ class CarComposeOwner : androidx.lifecycle.LifecycleOwner, androidx.savedstate.S
  /** The Google Play edition: menus and search use Android Auto's own screens, never panels drawn over the map (Google's review). */
  internal val playCar: Boolean get() = com.headunit.launcher.BuildConfig.STORE == "play"
  
@@ -1090,23 +1115,23 @@ index a3d5d0b..621a6ed 100644
  class MapScreen(carContext: CarContext, private val holder: CarHolder) : Screen(carContext) {
      private val handler = Handler(Looper.getMainLooper())
      private var running = false
-@@ -857,10 +878,12 @@ class MapScreen(carContext: CarContext, private val holder: CarHolder) : Screen(
-         // (while navigating it stays until a place is picked: it's how a stop is searched for)
-         if (e.previewing && (com.headunit.launcher.ui.CarSearch.open || com.headunit.launcher.ui.CarStops.open)) closeSearch()
+@@ -941,10 +962,12 @@ class MapScreen(carContext: CarContext, private val holder: CarHolder) : Screen(
+         // (no list left to show: arrived, or it was cleared by a route being picked)
+         if (com.headunit.launcher.ui.CarPlaces.open && (e.arrival != null || e.nearbyKind == null)) closeSearch()
          if (e.route == null && com.headunit.launcher.ui.CarStops.open) closeSearch()
 +        // "Share your reports with other drivers?" on a rotary knob car: asked on Android Auto's own screen, once the Report screen has closed
 +        if (e.askShare && knobCar(e.prefs)) try { if (screenManager.top === this) screenManager.push(ShareAskScreen(carContext, e)) } catch (x: Exception) { }
          val t = e.turn; val eta = e.eta
          // Android Auto's buttons only change with the state (rebuilding them every second while the distance counts down made the
          // host redo its layout for nothing); the turn and distance go to the car's displays through updateTrip
--        val sig = "${guiding}|${e.previewing}|${e.active}|${e.routes.size}|${e.busy}|${e.simMode}|${e.faster?.savedMin}|${e.soundMode}|${e.demoNext}|${stopOnCard(e)}|${com.headunit.launcher.ui.CarSearch.open}|${com.headunit.launcher.ui.CarSettingsCard.open}|${com.headunit.launcher.ui.CarStops.open}|${e.resume != null}"
-+        val sig = "${guiding}|${e.previewing}|${e.active}|${e.routes.size}|${e.busy}|${e.simMode}|${e.faster?.savedMin}|${e.soundMode}|${e.demoNext}|${stopOnCard(e)}|${com.headunit.launcher.ui.CarSearch.open}|${com.headunit.launcher.ui.CarSettingsCard.open}|${com.headunit.launcher.ui.CarStops.open}|${e.resume != null}|${knobCar(e.prefs)}|${voteId(e)}|${e.arrival != null}|${e.arrivalParking != null}|${e.tripFrom != null}|${e.places.slot("home") != null}|${e.routeZones.isNotEmpty()}"
+-        val sig = "${playCar && e.prefs.b(PreferenceKeys.CAR_SOUND_BTN, true)}|${guiding}|${e.previewing}|${e.active}|${e.routes.size}|${e.busy}|${e.simMode}|${e.faster?.savedMin}|${e.soundMode}|${e.demoNext}|${stopOnCard(e)}|${com.headunit.launcher.ui.CarSearch.open}|${com.headunit.launcher.ui.CarSettingsCard.open}|${com.headunit.launcher.ui.CarStops.open}|${com.headunit.launcher.ui.CarPlaces.open}|${e.resume != null}|${com.headunit.launcher.ui.CarButtons.side}"
++        val sig = "${playCar && e.prefs.b(PreferenceKeys.CAR_SOUND_BTN, true)}|${guiding}|${e.previewing}|${e.active}|${e.routes.size}|${e.busy}|${e.simMode}|${e.faster?.savedMin}|${e.soundMode}|${e.demoNext}|${stopOnCard(e)}|${com.headunit.launcher.ui.CarSearch.open}|${com.headunit.launcher.ui.CarSettingsCard.open}|${com.headunit.launcher.ui.CarStops.open}|${com.headunit.launcher.ui.CarPlaces.open}|${e.resume != null}|${com.headunit.launcher.ui.CarButtons.side}|${knobCar(e.prefs)}|${voteId(e)}|${e.arrival != null}|${e.arrivalParking != null}|${e.tripFrom != null}|${e.places.slot("home") != null}|${e.routeZones.isNotEmpty()}|${e.fuelSuggestion != null}|${e.avoidingMotorways}"
          if (sig != lastSig) { lastSig = sig; invalidate() }
          val tsig = "${t?.maneuver}|${t?.street}|${t?.landmark}|${t?.exit}|${t?.dist?.let { Math.round(it / 10) }}|${eta?.secs?.let { Math.round(it / 30) }}|${eta?.dist?.let { Math.round(it / 100) }}|${System.identityHashCode(t?.lanes)}"
          if (guiding && t != null && eta != null && tsig != lastTrip) {
-@@ -888,6 +911,20 @@ class MapScreen(carContext: CarContext, private val holder: CarHolder) : Screen(
-     private fun reportAction(): Action = (if (CarLayout.short) Action.Builder().setIcon(icon(R.drawable.ic_car_report)) else Action.Builder().setTitle(L.t("Report")))
-         .setOnClickListener { screenManager.push(ReportScreen(carContext, holder)) }.build()
+@@ -1005,6 +1028,20 @@ class MapScreen(carContext: CarContext, private val holder: CarHolder) : Screen(
+         return strip
+     }
  
 +    /** Another driver's report is up, to be confirmed or marked as gone: its id, on a rotary knob car (others tap the buttons drawn on it). */
 +    private fun voteId(e: NavEngine): String = if (knobCar(e.prefs)) e.alert?.voteId.orEmpty() else ""
@@ -1125,7 +1150,7 @@ index a3d5d0b..621a6ed 100644
      override fun onGetTemplate(): Template {
          // (Android Auto brings its buttons back up when they're laid out again)
          com.headunit.launcher.ui.CarButtons.poke()
-@@ -904,8 +941,18 @@ class MapScreen(carContext: CarContext, private val holder: CarHolder) : Screen(
+@@ -1033,8 +1070,23 @@ class MapScreen(carContext: CarContext, private val holder: CarHolder) : Screen(
              if ((e?.routes?.size ?: 0) > 1) strip.addAction(Action.Builder().setTitle(L.t("Next route")).setOnClickListener {
                  e?.let { en -> en.selectRoute((en.active + 1) % en.routes.size.coerceAtMost(3)) }; invalidate()
              }.build())
@@ -1134,6 +1159,11 @@ index a3d5d0b..621a6ed 100644
 +                strip.addAction(Action.Builder().setTitle(L.t("Avoid zones")).setOnClickListener {
 +                    e.prefs.put(PreferenceKeys.AVOIDZONES, true); e.dest?.let { e.startRoute(it, e.departMin, true) }; invalidate()
 +                }.build())
++            // the route card's other buttons, one at a time and only while there's room for a fourth: they're drawn on the map
++            else if (e != null && knobCar(e.prefs) && !e.prefs.b(PreferenceKeys.DEMO, false)) {
++                if (e.avoidingMotorways) strip.addAction(Action.Builder().setTitle(L.t("Use motorways")).setOnClickListener { e.useMotorways(); invalidate() }.build())
++                else if (e.fuelSuggestion != null) strip.addAction(Action.Builder().setTitle(L.own("Add fuel stop")).setOnClickListener { e.takeFuelStop(); invalidate() }.build())
++            }
              strip.addAction(Action.Builder().setTitle(L.t("Cancel")).setOnClickListener { e?.endRoute(); invalidate() }.build())
 -            return NavigationTemplate.Builder().setActionStrip(strip.build()).build()
 +            val pb = NavigationTemplate.Builder().setActionStrip(strip.build())
@@ -1145,7 +1175,7 @@ index a3d5d0b..621a6ed 100644
          }
          // voice guidance: all / alerts only / off (the same as the app's sound button)
          val soundIcon = when (e?.soundMode ?: 0) { 0 -> R.drawable.ic_car_sound_on; 1 -> R.drawable.ic_car_sound_alerts; else -> R.drawable.ic_car_sound_off }
-@@ -933,6 +980,15 @@ class MapScreen(carContext: CarContext, private val holder: CarHolder) : Screen(
+@@ -1069,6 +1121,15 @@ class MapScreen(carContext: CarContext, private val holder: CarHolder) : Screen(
                  strip.addAction(Action.Builder().setTitle(L.t("End demo")).setOnClickListener { e.stopSim(); invalidate() }.build())
                  strip.addAction(Action.Builder().setTitle("${e.simMode}\u00D7").setOnClickListener { e.cycleSimSpeed(); invalidate() }.build())
                  strip.addAction(Action.Builder().setTitle(L.t("Skip turn")).setOnClickListener { e.skipTurn(); invalidate() }.build())
@@ -1161,10 +1191,10 @@ index a3d5d0b..621a6ed 100644
              } else {
                  if (stopOnCard(e)) {
                      // the route is ended from the trip card, which has only that button: the whole route and other ways to go are
-@@ -953,6 +1009,29 @@ class MapScreen(carContext: CarContext, private val holder: CarHolder) : Screen(
-             // the app's search card is over the map: Android Auto's buttons would sit on top of it, so there's just one to close it
-             // (which a rotary knob can reach too)
-             strip.addAction(Action.Builder().setIcon(icon(R.drawable.ic_car_close)).setOnClickListener { closeSearch() }.build())
+@@ -1085,6 +1146,29 @@ class MapScreen(carContext: CarContext, private val holder: CarHolder) : Screen(
+                 }
+             }
+             strip.addAction(Action.Builder().setIcon(icon(R.drawable.ic_car_settings)).setOnClickListener { openSettings() }.build())
 +        } else if (e != null && knobCar(e.prefs)) {
 +            // a rotary knob: the search and the places the app draws on the map can't be reached with it, so they're buttons here
 +            // (Report is in the settings list; with a trip to carry on, Search, Recent and Favourites are together under Places)
@@ -1191,12 +1221,16 @@ index a3d5d0b..621a6ed 100644
          } else {
              // Report has the Search button's place, and Search is the first row in Places. Every car gets Places: a rotary knob or
              // the car's buttons can only reach Android Auto's own buttons, never the search bar and chips the app draws on the map
-@@ -970,8 +1049,12 @@ class MapScreen(carContext: CarContext, private val holder: CarHolder) : Screen(
-                 .setOnClickListener { screenManager.push(PlacesScreen(carContext, holder)) }.build())
+@@ -1100,12 +1184,16 @@ class MapScreen(carContext: CarContext, private val holder: CarHolder) : Screen(
              strip.addAction(Action.Builder().setIcon(icon(R.drawable.ic_car_settings)).setOnClickListener { openSettings() }.build())
+             }
          }
 +        // (a car with only a rotary knob: Home, once it's set, in place of the hand that moves the map, which such cars may not show at all)
 +        val home = if (e != null && dialOnly(e.prefs)) e.places.slot("home") else null
+         // (with words on them the buttons reach further left: the cards go under the row where they'd meet)
+         val row = strip.build()
+         val words = row.actions.map { it.title?.toString().orEmpty() }
+         com.headunit.launcher.ui.CarButtons.rowDp = if (guiding && words.any { it.isNotEmpty() }) com.headunit.launcher.ScreenFit.stripWidth(words) else 0f
          val mapStrip = ActionStrip.Builder()
 -            .addAction(Action.PAN)
 +            .addAction(if (e == null || home == null) Action.PAN else Action.Builder().setIcon(icon(R.drawable.ic_car_home)).setOnClickListener {
@@ -1205,7 +1239,7 @@ index a3d5d0b..621a6ed 100644
              .addAction(Action.Builder().setIcon(icon(R.drawable.ic_car_plus)).setOnClickListener { e?.zoom(0.7) }.build())
              .addAction(Action.Builder().setIcon(icon(R.drawable.ic_car_minus)).setOnClickListener { e?.zoom(-0.7) }.build())
              .addAction(Action.Builder().setIcon(icon(R.drawable.ic_car_recenter)).setOnClickListener { e?.recenter(byUser = true) }.build())
-@@ -1317,9 +1400,43 @@ private fun distFrom(e: NavEngine?, p: Place): String {
+@@ -1442,9 +1530,43 @@ private fun distFrom(e: NavEngine?, p: Place): String {
  }
  
  /** Home, Work, your saved places, favourites and recent destinations: tap one to go. */
@@ -1250,7 +1284,7 @@ index a3d5d0b..621a6ed 100644
          val limit = try { carContext.getCarService(ConstraintManager::class.java).getContentLimit(ConstraintManager.CONTENT_LIMIT_TYPE_LIST) } catch (x: Exception) { 6 }
          val list = ItemList.Builder().setNoItemsMessage(L.t(if (e == null) "Starting the map…" else "No saved or recent places yet"))
          // Search first: on cars that don't pass taps on to the map, this is the way in to it (the Search button is Report now)
-@@ -1329,6 +1446,16 @@ class PlacesScreen(carContext: CarContext, private val holder: CarHolder) : Scre
+@@ -1454,6 +1576,16 @@ class PlacesScreen(carContext: CarContext, private val holder: CarHolder) : Scre
                  .setImage(rowIcon(carContext, R.drawable.ic_car_search, 0xFF9CA4BF.toInt()))
                  .setOnClickListener { screenManager.push(SearchScreen(carContext, holder)) }.build())
              shownRows = 1
@@ -1267,7 +1301,7 @@ index a3d5d0b..621a6ed 100644
          }
          if (e != null) {
              // (label, place, icon, colour) in the app's colours: Home blue, Work amber, saved teal, favourites gold, recent grey
-@@ -1365,11 +1492,30 @@ class PlacesScreen(carContext: CarContext, private val holder: CarHolder) : Scre
+@@ -1490,11 +1622,30 @@ class PlacesScreen(carContext: CarContext, private val holder: CarHolder) : Scre
      }
  
      private fun go(e: NavEngine, p: Place) {
@@ -1298,7 +1332,7 @@ index a3d5d0b..621a6ed 100644
  /** "Report here": police, crash, hazard, broken down or mobile camera, saved where you are (the same reports as the phone's). */
  /**
   * Other routes while navigating (from Settings): asks for them, then lists them with how they compare, to pick with a touch or the
-@@ -1385,7 +1531,12 @@ class AltRoutesScreen(carContext: CarContext, private val holder: CarHolder) : S
+@@ -1510,7 +1661,12 @@ class AltRoutesScreen(carContext: CarContext, private val holder: CarHolder) : S
      init {
          holder.engine?.let { it.findAlternatives(); asked = System.currentTimeMillis(); handler.postDelayed(poll, 1500) }
          lifecycle.addObserver(object : androidx.lifecycle.DefaultLifecycleObserver {
@@ -1312,7 +1346,7 @@ index a3d5d0b..621a6ed 100644
          })
      }
  
-@@ -1410,6 +1561,86 @@ class AltRoutesScreen(carContext: CarContext, private val holder: CarHolder) : S
+@@ -1535,6 +1691,86 @@ class AltRoutesScreen(carContext: CarContext, private val holder: CarHolder) : S
      }
  }
  
@@ -1399,7 +1433,7 @@ index a3d5d0b..621a6ed 100644
  /** One of your reports, tapped on the car's map: Remove takes just that one away, Keep goes back to the map. */
  class RemoveReportScreen(carContext: CarContext, private val engine: NavEngine, private val r: NavEngine.Report) : Screen(carContext) {
      override fun onGetTemplate(): Template {
-@@ -1492,6 +1723,11 @@ class SearchScreen(carContext: CarContext, private val holder: CarHolder, initia
+@@ -1653,6 +1889,11 @@ class SearchScreen(carContext: CarContext, private val holder: CarHolder, initia
          if (e.pendingSave != null) { e.pickPlace(p); return }
          when { mode == "stop" && e.driving() -> e.addStop(p); mode == "ask" -> e.goOrAsk(p); else -> e.startRoute(p) }
      }
@@ -1411,7 +1445,7 @@ index a3d5d0b..621a6ed 100644
      private var query = initial
      private var shown: List<Place> = emptyList()
      private val handler = Handler(Looper.getMainLooper())
-@@ -1597,7 +1833,7 @@ class SearchScreen(carContext: CarContext, private val holder: CarHolder, initia
+@@ -1771,7 +2012,7 @@ class SearchScreen(carContext: CarContext, private val holder: CarHolder, initia
                  val r = Row.Builder().setTitle(label).setImage(rowIcon(carContext, ic.first, ic.second))
                  val line = listOf(distFrom(e, p), if (label == p.name) p.sub else p.name).filter { it.isNotBlank() }.joinToString(" · ")
                  if (line.isNotBlank()) r.addText(line)
@@ -1420,7 +1454,7 @@ index a3d5d0b..621a6ed 100644
                  list.addItem(r.build())
              }
          }
-@@ -1607,7 +1843,7 @@ class SearchScreen(carContext: CarContext, private val holder: CarHolder, initia
+@@ -1781,7 +2022,7 @@ class SearchScreen(carContext: CarContext, private val holder: CarHolder, initia
              val r = Row.Builder().setTitle(p.name).setImage(logoIcon(p) ?: rowIcon(carContext, R.drawable.ic_car_pin, 0xFFEA4335.toInt()))
              val line = listOf(distFrom(e, p), p.sub).filter { it.isNotBlank() }.joinToString(" · ")
              if (line.isNotBlank()) r.addText(line)
@@ -1429,7 +1463,7 @@ index a3d5d0b..621a6ed 100644
              list.addItem(r.build())
          }
          val b = SearchTemplate.Builder(object : SearchTemplate.SearchCallback {
-@@ -1638,7 +1874,9 @@ class SearchScreen(carContext: CarContext, private val holder: CarHolder, initia
+@@ -1823,7 +2064,9 @@ class SearchScreen(carContext: CarContext, private val holder: CarHolder, initia
  }
  
  /** Fuel, charging, food, coffee or parking near you (or along the route): the same search as the app's chips. Tap one to go. */
@@ -1440,7 +1474,7 @@ index a3d5d0b..621a6ed 100644
      private val handler = Handler(Looper.getMainLooper())
      private var shown: List<com.headunit.launcher.Nearby>? = null
      private var busyShown = true
-@@ -1653,6 +1891,7 @@ class NearbyScreen(carContext: CarContext, private val holder: CarHolder, privat
+@@ -1838,6 +2081,7 @@ class NearbyScreen(carContext: CarContext, private val holder: CarHolder, privat
      }
  
      init {
@@ -1448,7 +1482,7 @@ index a3d5d0b..621a6ed 100644
          holder.engine?.loadNearby(kind, false)
          lifecycle.addObserver(object : DefaultLifecycleObserver {
              override fun onStart(owner: LifecycleOwner) {
-@@ -1662,13 +1901,13 @@ class NearbyScreen(carContext: CarContext, private val holder: CarHolder, privat
+@@ -1847,13 +2091,13 @@ class NearbyScreen(carContext: CarContext, private val holder: CarHolder, privat
              }
              override fun onStop(owner: LifecycleOwner) { handler.removeCallbacks(poll) }
              // the places drawn on the map go with the list (picking one already cleared them)
@@ -1457,16 +1491,16 @@ index a3d5d0b..621a6ed 100644
          })
      }
  
--    private val title = if (kind.contains(':')) kind.substringAfter(':') else L.t(when (kind) { "fuel" -> "Fuel"; "charging" -> "Charging"; "food" -> "Food"; "coffee" -> "Coffee"; "parking" -> "Parking"; "toilets" -> "Toilets"; "services" -> "Services"; "lorrypark" -> "Lorry parks"; "places" -> "Your places"; "tracks" -> "Your tracks"; else -> "Nearby" })
+-    private val title = com.headunit.launcher.PlaceWords.title(kind) ?: if (kind.contains(':')) kind.substringAfter(':') else L.t(when (kind) { "fuel" -> "Fuel"; "charging" -> "Charging"; "food" -> "Food"; "coffee" -> "Coffee"; "parking" -> "Parking"; "toilets" -> "Toilets"; "services" -> "Services"; "lorrypark" -> "Lorry parks"; "places" -> "Your places"; "tracks" -> "Your tracks"; else -> "Nearby" })
 -    private val iconRes = when (kind) { "fuel" -> R.drawable.ic_car_fuel; "charging" -> R.drawable.ic_car_charging; "food" -> R.drawable.ic_car_food; "coffee" -> R.drawable.ic_car_coffee; "parking" -> R.drawable.ic_car_parking; else -> R.drawable.ic_car_pin }
 -    private val tint = when (kind) { "fuel" -> 0xFFEA4335.toInt(); "charging" -> 0xFF34A853.toInt(); "food" -> 0xFFF29900.toInt(); "coffee" -> 0xFFA56BFF.toInt(); else -> 0xFF4C8DFF.toInt() }
-+    private val title = if (kind.contains(':')) kind.substringAfter(':') else L.t(when (kind) { "fuel" -> if (cheapest) "Cheapest fuel" else "Fuel"; "charging" -> "Charging"; "food" -> "Food"; "coffee" -> "Coffee"; "groceries" -> "Supermarkets"; "parking" -> "Parking"; "toilets" -> "Toilets"; "services" -> "Services"; "lorrypark" -> "Lorry parks"; "places" -> "Your places"; "tracks" -> "Your tracks"; else -> "Nearby" })
++    private val title = com.headunit.launcher.PlaceWords.title(kind) ?: if (kind.contains(':')) kind.substringAfter(':') else L.t(when (kind) { "fuel" -> if (cheapest) "Cheapest fuel" else "Fuel"; "charging" -> "Charging"; "food" -> "Food"; "coffee" -> "Coffee"; "groceries" -> "Supermarkets"; "parking" -> "Parking"; "toilets" -> "Toilets"; "services" -> "Services"; "lorrypark" -> "Lorry parks"; "places" -> "Your places"; "tracks" -> "Your tracks"; else -> "Nearby" })
 +    private val iconRes = when (kind) { "fuel" -> R.drawable.ic_car_fuel; "charging" -> R.drawable.ic_car_charging; "food" -> R.drawable.ic_car_food; "coffee" -> R.drawable.ic_car_coffee; "groceries" -> R.drawable.ic_car_cart; "parking" -> R.drawable.ic_car_parking; else -> R.drawable.ic_car_pin }
 +    private val tint = when (kind) { "fuel" -> 0xFFEA4335.toInt(); "charging" -> 0xFF34A853.toInt(); "food" -> 0xFFF29900.toInt(); "coffee" -> 0xFFA56BFF.toInt(); "groceries" -> 0xFF7CB342.toInt(); else -> 0xFF4C8DFF.toInt() }
  
      override fun onGetTemplate(): Template {
          val e = holder.engine
-@@ -1730,6 +1969,14 @@ class CarSettingsScreen(carContext: CarContext, private val holder: CarHolder, p
+@@ -1926,6 +2170,14 @@ class CarSettingsScreen(carContext: CarContext, private val holder: CarHolder, p
          // reached with a rotary knob too)
          if (e != null && e.route != null && !e.previewing) rows += Row.Builder().setTitle(L.t("End route"))
              .setOnClickListener { e.endRoute(); screenManager.popToRoot() }.build()
@@ -1482,30 +1516,31 @@ index a3d5d0b..621a6ed 100644
          if (e != null && e.driving()) rows += Row.Builder().setTitle(L.t("Add a stop"))
              .addText(if (e.via.isEmpty()) L.t("Search for a place on the way") else e.via.joinToString(" › ") { it.name })
 diff --git a/app/src/main/kotlin/com/headunit/launcher/ui/CarOverlay.kt b/app/src/main/kotlin/com/headunit/launcher/ui/CarOverlay.kt
-index dc05f4a..d415fde 100644
+index 7253bc7..63af7ca 100644
 --- a/app/src/main/kotlin/com/headunit/launcher/ui/CarOverlay.kt
 +++ b/app/src/main/kotlin/com/headunit/launcher/ui/CarOverlay.kt
-@@ -517,7 +517,9 @@ private fun CarScreenBody(engine: NavEngine, a: android.graphics.Rect?, actions:
+@@ -639,8 +639,10 @@ private fun CarScreenBody(engine: NavEngine, a: android.graphics.Rect?, actions:
          val searchBtnCar = mapUiOn && engine.prefs.b(PreferenceKeys.SEARCH_BUTTON, false)
          val mapUi = mapUiOn && !(uiAsleep && !CarSearch.open) && !searchBtnCar
          // (the sound button when not navigating can be left off: Settings > Android Auto)
--        val soundBtn = engine.prefs.b(PreferenceKeys.CAR_SOUND_BTN, true)
 +        // (a car with only a rotary knob: buttons drawn on the map can't be pressed, so they're left off; see dialOnly)
 +        val dial = com.headunit.launcher.car.dialOnly(engine.prefs)
-+        val soundBtn = engine.prefs.b(PreferenceKeys.CAR_SOUND_BTN, true) && !dial
+         // (in the Google Play edition it's in Android Auto's row of buttons)
+-        val soundBtn = !carDrivingOnly && engine.prefs.b(PreferenceKeys.CAR_SOUND_BTN, true)
++        val soundBtn = !carDrivingOnly && engine.prefs.b(PreferenceKeys.CAR_SOUND_BTN, true) && !dial
          // (whether there's a turn, and whether its card is slim, are read here; the turn itself, which changes every few metres, only in
          // the card, so the rest of the car screen isn't redrawn several times a second)
          val hasTurn by remember { derivedStateOf { engine.turn != null } }
-@@ -653,7 +655,7 @@ private fun CarScreenBody(engine: NavEngine, a: android.graphics.Rect?, actions:
+@@ -814,7 +816,7 @@ private fun CarScreenBody(engine: NavEngine, a: android.graphics.Rect?, actions:
                      CompositionLocalProvider(LocalDensity provides Density(dens.density * speedScale, dens.fontScale)) { ImmSpeed(engine) }
                  }
-                 if (tripCol && !colAway) Box(Modifier.onSizeChanged { tripColH = it.height }) {
--                    CompositionLocalProvider(LocalDensity provides Density(dens.density * cardScale, dens.fontScale)) { TripColumn(engine, showEnd = !tile) }
-+                    CompositionLocalProvider(LocalDensity provides Density(dens.density * cardScale, dens.fontScale)) { TripColumn(engine, showEnd = !tile && !dial) }
+                 if (tripCol && !colAway && !placesOpen) Box(Modifier.onSizeChanged { tripColH = it.height }) {
+-                    CompositionLocalProvider(LocalDensity provides Density(dens.density * tripScale, dens.fontScale)) { TripColumn(engine, showEnd = !tile) }
++                    CompositionLocalProvider(LocalDensity provides Density(dens.density * tripScale, dens.fontScale)) { TripColumn(engine, showEnd = !tile && !dial) }
                  }
-                 if (!tile && tripCol && !colAway) Box(Modifier.heightIn(max = optionalRoom).clipToBounds().onSizeChanged { optionalColH = it.height }) {
+                 if (!tile && tripCol && !colAway && !placesOpen) Box(Modifier.heightIn(max = optionalRoom).clipToBounds().onSizeChanged { optionalColH = it.height }) {
                      CompositionLocalProvider(LocalDensity provides Density(dens.density * cardScale, dens.fontScale)) {
-@@ -778,13 +780,14 @@ private fun CarScreenBody(engine: NavEngine, a: android.graphics.Rect?, actions:
+@@ -963,13 +965,14 @@ private fun CarScreenBody(engine: NavEngine, a: android.graphics.Rect?, actions:
          AnimatedVisibility(alert != null && !altsOpen && !worksPopup && !alertOnTrip, modifier = alertMod, enter = fadeIn(), exit = fadeOut()) { alert?.let { a ->
              // (the speed limit pop-up follows Speed-limit sign size, like the sign itself: it was small on an 8-inch screen, José Antonio Arriaga)
              val ls = if (a.kind == "limit") engine.prefs.i(PreferenceKeys.CAR_LIMIT_SIZE, 100).coerceIn(80, 170) / 100f else 1f
@@ -1519,79 +1554,113 @@ index dc05f4a..d415fde 100644
 -        if (engine.askShare && !searching && !settingsOpen) ShareReportsCard(engine, car = true,
 +        // (a rotary knob gets it on Android Auto's own screen instead, see ShareAskScreen)
 +        if (engine.askShare && !searching && !settingsOpen && !com.headunit.launcher.car.knobCar(engine.prefs)) ShareReportsCard(engine, car = true,
-             Modifier.align(Alignment.Center).padding(start = left, top = top, end = insR + 8.dp, bottom = bottom))
+             Modifier.align(Alignment.Center).pads(start = left, top = top, end = farIns + 8.dp, bottom = bottom).zIndex(6f))
  
          // the search card: over the map from the left edge to Android Auto's zoom buttons (its other buttons give way to one
-@@ -838,7 +841,7 @@ private fun CarScreenBody(engine: NavEngine, a: android.graphics.Rect?, actions:
-                         Box(Modifier.weight(1f)) { hazards() }
-                         Box(Modifier.padding(start = 30.dp, top = 14.dp)) { CompositionLocalProvider(LocalDensity provides Density(dens.density * speedScale, dens.fontScale)) { ImmSpeed(engine) } }
+@@ -1037,7 +1040,7 @@ private fun CarScreenBody(engine: NavEngine, a: android.graphics.Rect?, actions:
+                         if (speedLeft) speed()
+                         hazards()
+                         if (placesOpen) places()
+-                        else if (guiding) CompositionLocalProvider(LocalDensity provides Density(dens.density * tripScale, dens.fontScale)) { TripCard(engine, actions, alertAlone = alertAlone, fill = true, buttonsShown = true, bar = true) }
++                        else if (guiding) CompositionLocalProvider(LocalDensity provides Density(dens.density * tripScale, dens.fontScale)) { TripCard(engine, actions, alertAlone = alertAlone, fill = true, buttonsShown = !dial, bar = true) }
                      }
--                    if (guiding) CompositionLocalProvider(LocalDensity provides Density(dens.density * cardScale, dens.fontScale)) { Box(Modifier.onSizeChanged { tripPx = it.height }) { TripCard(engine, actions, alertAlone = alertAlone, fill = !small, oneLine = small, buttonsShown = !tile, bar = !slim) } }
-+                    if (guiding) CompositionLocalProvider(LocalDensity provides Density(dens.density * cardScale, dens.fontScale)) { Box(Modifier.onSizeChanged { tripPx = it.height }) { TripCard(engine, actions, alertAlone = alertAlone, fill = !small, oneLine = small, buttonsShown = !tile && !dial, bar = !slim) } }
+                 } else Column(
+                     Modifier.align(Alignment.BottomStart).padding(start = left, bottom = bottom)
+@@ -1053,7 +1056,7 @@ private fun CarScreenBody(engine: NavEngine, a: android.graphics.Rect?, actions:
+                         else { Box(Modifier.weight(1f)) { hazards() }; Box(Modifier.padding(start = 30.dp, top = 14.dp)) { speed() } }
+                     }
+                     if (placesOpen) places()
+-                    else if (guiding) CompositionLocalProvider(LocalDensity provides Density(dens.density * tripScale, dens.fontScale)) { Box(Modifier.onSizeChanged { tripPx = it.height }) { TripCard(engine, actions, alertAlone = alertAlone, fill = !small, oneLine = small, buttonsShown = !tile, bar = !slim) } }
++                    else if (guiding) CompositionLocalProvider(LocalDensity provides Density(dens.density * tripScale, dens.fontScale)) { Box(Modifier.onSizeChanged { tripPx = it.height }) { TripCard(engine, actions, alertAlone = alertAlone, fill = !small, oneLine = small, buttonsShown = !tile && !dial, bar = !slim) } }
                  }
              } else {
                  var leftColW by remember { mutableStateOf(0) }
-@@ -870,14 +873,14 @@ private fun CarScreenBody(engine: NavEngine, a: android.graphics.Rect?, actions:
+@@ -1089,7 +1092,7 @@ private fun CarScreenBody(engine: NavEngine, a: android.graphics.Rect?, actions:
                          Row(verticalAlignment = Alignment.Bottom, horizontalArrangement = Arrangement.spacedBy(10.dp)) {
-                             CompositionLocalProvider(LocalDensity provides Density(dens.density * speedScale, dens.fontScale)) { ImmSpeed(engine) }
+                             if (!mir) CompositionLocalProvider(LocalDensity provides Density(dens.density * speedScale, dens.fontScale)) { ImmSpeed(engine) }
                              // (allowed to shrink, so on the narrowest tiles it gives way rather than pushing past the edge)
--                            if (guiding && carTripAt == "auto" && !tripDocked && !tripCol) Box(Modifier.weight(1f, fill = false)) { CompositionLocalProvider(LocalDensity provides Density(dens.density * cardScale, dens.fontScale)) { TripCard(engine, actions, alertAlone = alertAlone, fill = false, oneLine = small, buttonsShown = !tile, bar = !slim) } }
-+                            if (guiding && carTripAt == "auto" && !tripDocked && !tripCol) Box(Modifier.weight(1f, fill = false)) { CompositionLocalProvider(LocalDensity provides Density(dens.density * cardScale, dens.fontScale)) { TripCard(engine, actions, alertAlone = alertAlone, fill = false, oneLine = small, buttonsShown = !tile && !dial, bar = !slim) } }
+-                            if (guiding && carTripAt == "auto" && !tripDocked && !tripCol && !placesOpen) Box(Modifier.weight(1f, fill = false)) { CompositionLocalProvider(LocalDensity provides Density(dens.density * tripScale, dens.fontScale)) { TripCard(engine, actions, alertAlone = alertAlone, fill = false, oneLine = small, buttonsShown = !tile, bar = !slim) } }
++                            if (guiding && carTripAt == "auto" && !tripDocked && !tripCol && !placesOpen) Box(Modifier.weight(1f, fill = false)) { CompositionLocalProvider(LocalDensity provides Density(dens.density * tripScale, dens.fontScale)) { TripCard(engine, actions, alertAlone = alertAlone, fill = false, oneLine = small, buttonsShown = !tile && !dial, bar = !slim) } }
+                             if (mir) CompositionLocalProvider(LocalDensity provides Density(dens.density * speedScale, dens.fontScale)) { ImmSpeed(engine) }
                          }
-                     } else if (guiding && carTripAt == "auto" && !tripDocked && !tripCol) {
-                         // as wide as the turn card above it (with more than a couple of buttons picked for it, it needs its own width)
+                     } else if (guiding && carTripAt == "auto" && !tripDocked && !tripCol && !placesOpen) {
+@@ -1097,7 +1100,7 @@ private fun CarScreenBody(engine: NavEngine, a: android.graphics.Rect?, actions:
                          // (Add stop doesn't count: it sits at the end of the route bar, not among the buttons)
                          val sameW = (carTripButtonsOn(engine.prefs) - "stop").size <= 2
                          Box(if (sameW) Modifier.width(turnCardW) else Modifier) {
--                            CompositionLocalProvider(LocalDensity provides Density(dens.density * cardScale, dens.fontScale)) { TripCard(engine, actions, alertAlone = alertAlone, fill = sameW, oneLine = small, buttonsShown = !tile, bar = !slim, minW = if (sameW) 0.dp else turnCardW / cardScale) }
-+                            CompositionLocalProvider(LocalDensity provides Density(dens.density * cardScale, dens.fontScale)) { TripCard(engine, actions, alertAlone = alertAlone, fill = sameW, oneLine = small, buttonsShown = !tile && !dial, bar = !slim, minW = if (sameW) 0.dp else turnCardW / cardScale) }
+-                            CompositionLocalProvider(LocalDensity provides Density(dens.density * tripScale, dens.fontScale)) { TripCard(engine, actions, alertAlone = alertAlone, fill = sameW, oneLine = small, buttonsShown = !tile, bar = !slim, minW = if (sameW) 0.dp else turnCardW / tripScale) }
++                            CompositionLocalProvider(LocalDensity provides Density(dens.density * tripScale, dens.fontScale)) { TripCard(engine, actions, alertAlone = alertAlone, fill = sameW, oneLine = small, buttonsShown = !tile && !dial, bar = !slim, minW = if (sameW) 0.dp else turnCardW / tripScale) }
                          }
                      }
                  }
-@@ -914,13 +917,13 @@ private fun CarScreenBody(engine: NavEngine, a: android.graphics.Rect?, actions:
+@@ -1146,7 +1149,7 @@ private fun CarScreenBody(engine: NavEngine, a: android.graphics.Rect?, actions:
                      contentAlignment = Alignment.BottomCenter,
                  ) {
-                     CompositionLocalProvider(LocalDensity provides Density(dens.density * cardScale, dens.fontScale)) {
--                        Box(Modifier.onSizeChanged { dockH = it.height }) { TripCard(engine, actions, alertAlone = alertAlone, fill = false, oneLine = true, buttonsShown = !tile, docked = true) }
-+                        Box(Modifier.onSizeChanged { dockH = it.height }) { TripCard(engine, actions, alertAlone = alertAlone, fill = false, oneLine = true, buttonsShown = !tile && !dial, docked = true) }
+                     CompositionLocalProvider(LocalDensity provides Density(dens.density * tripScale, dens.fontScale)) {
+-                        Box(Modifier.onSizeChanged { dockH = it.height }.onGloballyPositioned { cover(5, it.boundsInRoot()) }) { CoverGone(engine, 5); TripCard(engine, actions, alertAlone = alertAlone, fill = false, oneLine = true, buttonsShown = !tile, docked = true) }
++                        Box(Modifier.onSizeChanged { dockH = it.height }.onGloballyPositioned { cover(5, it.boundsInRoot()) }) { CoverGone(engine, 5); TripCard(engine, actions, alertAlone = alertAlone, fill = false, oneLine = true, buttonsShown = !tile && !dial, docked = true) }
                      }
                  }
-                 if (guiding && carTripAt != "auto" && !tripDocked && !tripCol) Box(
-                     Modifier.align(if (carTripAt == "centre") Alignment.BottomCenter else Alignment.BottomEnd)
-                         .padding(bottom = bottom, end = if (carTripAt == "right") speedEnd else 0.dp)
--                ) { CompositionLocalProvider(LocalDensity provides Density(dens.density * cardScale, dens.fontScale)) { TripCard(engine, actions, alertAlone = alertAlone, fill = false, oneLine = small, buttonsShown = !tile, bar = !slim) } }
-+                ) { CompositionLocalProvider(LocalDensity provides Density(dens.density * cardScale, dens.fontScale)) { TripCard(engine, actions, alertAlone = alertAlone, fill = false, oneLine = small, buttonsShown = !tile && !dial, bar = !slim) } }
+                 if (guiding && carTripAt != "auto" && !tripDocked && !tripCol && !placesOpen) Box(
+@@ -1154,7 +1157,7 @@ private fun CarScreenBody(engine: NavEngine, a: android.graphics.Rect?, actions:
+                         .pads(bottom = bottom, end = if (carTripAt == "right") speedEnd else 0.dp)
+                         // (your arrow goes above it)
+                         .onGloballyPositioned { engine.bottomCover = ((vT + vH - it.boundsInRoot().top) / vH).coerceIn(0f, 0.6f).toDouble(); cover(5, it.boundsInRoot()) }
+-                ) { CoverGone(engine, 5); CompositionLocalProvider(LocalDensity provides Density(dens.density * tripScale, dens.fontScale)) { TripCard(engine, actions, alertAlone = alertAlone, fill = false, oneLine = small, buttonsShown = !tile, bar = !slim) } }
++                ) { CoverGone(engine, 5); CompositionLocalProvider(LocalDensity provides Density(dens.density * tripScale, dens.fontScale)) { TripCard(engine, actions, alertAlone = alertAlone, fill = false, oneLine = small, buttonsShown = !tile && !dial, bar = !slim) } }
                  // (in the top corner it makes way for Android Auto's buttons, and for the routes box, which opens there)
-                 if (!carSpeedLeft && !speedUnderTurn && !(speedCorner && (stripShown || engine.altListOpen))) BoxWithConstraints(speedMod.onSizeChanged { speedW = if (speedTopRight || speedCorner) 0 else it.width }) {
-                     val availableFit = minOf(1f, (maxWidth.value / 220f).coerceAtLeast(0.25f), (maxHeight.value / 150f).coerceAtLeast(0.25f))
-@@ -1014,6 +1017,8 @@ private fun FasterCard(engine: NavEngine, modifier: Modifier) {
+                 if (!carSpeedLeft && !speedUnderTurn && !(speedCorner && !mir && (stripShown || engine.altListOpen))) BoxWithConstraints(speedMod.onGloballyPositioned { cover(4, it.boundsInRoot()) }.onSizeChanged { val up = speedTopRight || speedCorner; speedW = if (up) 0 else it.width; farSpeedH = if (up) 0 else it.height }) {
+                     CoverGone(engine, 4)
+@@ -1268,6 +1271,8 @@ private fun FasterCard(engine: NavEngine, modifier: Modifier) {
              Text(L.t("Faster route found"), color = c.text, fontSize = 18.sp, fontWeight = FontWeight.Bold, maxLines = 1, overflow = TextOverflow.Ellipsis)
-             Text(L.t("Saves about {0} min", fr.savedMin), color = Good, fontSize = 14.sp, fontWeight = FontWeight.Medium, maxLines = 1)
+             Text(L.t("Saves about {0} min", fr.savedMin), color = Good, fontSize = 15.sp, fontWeight = FontWeight.Medium, maxLines = 1)
          }
 +        // (a rotary knob has Switch and Keep in Android Auto's own row)
 +        if (com.headunit.launcher.car.dialOnly(engine.prefs)) return@Row
          Box(Modifier.carTap("faster-yes") { engine.acceptFaster() }) { ImmPill(L.t("Switch"), {}, filled = true) }
          Box(Modifier.carTap("faster-no") { engine.dismissFaster() }) { ImmPill(L.t("Keep"), {}) }
      }
-@@ -1337,10 +1342,11 @@ private fun CarRoutePreview(engine: NavEngine, side: Boolean = false) {
+@@ -1645,6 +1650,11 @@ private fun CarRoutePreview(engine: NavEngine) {
+     val ev = engine.prefs.s(PreferenceKeys.FUEL_TYPE, "E10") == "EV"
      val mpg = engine.prefs.s(if (ev) "evmpk" else "fuelmpg", "").toDoubleOrNull()?.takeIf { it > 0 }
      val ppl = pricePence(engine.prefs.s(if (ev) "evppk" else "fuelppl", ""), ev, engine.prefs)
-     val cost: @Composable (com.headunit.launcher.Route) -> Unit = { r ->
--        if (mpg != null && ppl != null && !carDrivingOnly) Row(verticalAlignment = Alignment.CenterVertically, modifier = Modifier.padding(top = 2.dp)) {
++    // (petrol and diesel: by how fast each route is, with a figure for town and one for the motorway)
++    val costs = remember(rs, mpg, ppl) { rs.map { r ->
 +        val two = if (!ev && engine.twoMpg() != null) engine.fuelCostOf(r.len, r.time) else null
-+        if ((two != null || mpg != null) && ppl != null && !carDrivingOnly) Row(verticalAlignment = Alignment.CenterVertically, modifier = Modifier.padding(top = 2.dp)) {
-             androidx.compose.material3.Icon(if (ev) androidx.compose.material.icons.Icons.Rounded.EvStation else androidx.compose.material.icons.Icons.Rounded.LocalGasStation, null, tint = c.sub, modifier = Modifier.size(13.dp))
-             Text((if (ev) L.t("Charging about ") else L.t("Fuel about ")) + formatMoney(engine.prefs, 
--                if (ev) r.len / 1609.344 / mpg * ppl / 100.0 else r.len / 1609.344 / mpg * 4.54609 * ppl / 100.0),
-+                two ?: (r.len / 1609.344 / (mpg ?: 1.0) * (if (ev) 1.0 else 4.54609) * ppl / 100.0)),
-                 color = c.text.copy(alpha = 0.8f), fontSize = 13.sp, maxLines = 1, overflow = TextOverflow.Ellipsis, modifier = Modifier.padding(start = 4.dp))
-         }
-     }
++        if (ppl == null || carDrivingOnly) null else two ?: mpg?.let { r.len / 1609.344 / it * (if (ev) 1.0 else 4.54609) * ppl / 100.0 }
++    } }
+     // "Demo" (with the demo drive switched on in Settings): the countdown or Start then begins this trip as a demo drive
+     val demoOn = engine.prefs.b(PreferenceKeys.DEMO, false) && !carDrivingOnly
+     // a clean air or low emission zone on the way (a charge may apply), with Avoid zones, as in the app; then the weather along
+@@ -1677,7 +1687,7 @@ private fun CarRoutePreview(engine: NavEngine) {
+     val shown = remember(rs) { routesToShow(rs) }
+     BoxWithConstraints(Modifier.fillMaxWidth()) {
+         // (three lines a route take about 84 dp, two about 58, the fuel cost 21 more, and everything round them about 160)
+-        val low = maxHeight < 160.dp + (if (mpg != null && ppl != null && !carDrivingOnly) 105.dp else 84.dp) * shown.size
++        val low = maxHeight < 160.dp + (if (costs.any { it != null }) 105.dp else 84.dp) * shown.size
+         val gap = if (low) 6.dp else 10.dp
+         Column(Modifier.fillMaxWidth().floating(if (low) 24.dp else 28.dp).padding(if (low) 10.dp else 14.dp), verticalArrangement = Arrangement.spacedBy(gap)) {
+             Row(verticalAlignment = Alignment.CenterVertically) {
+@@ -1723,11 +1733,11 @@ private fun CarRoutePreview(engine: NavEngine) {
+                             if (extra >= 1) Text(L.t("No tolls · +{0} min", extra), color = delayTint(0, c.surface), fontSize = 15.sp, fontWeight = FontWeight.SemiBold, maxLines = 1, overflow = TextOverflow.Ellipsis)
+                         } else if (r.toll && rs.any { it.noToll }) Text(L.t("Tolls"), color = delayTint(1, c.surface), fontSize = 15.sp, fontWeight = FontWeight.SemiBold, maxLines = 1)
+                         // (just the chosen route's when there's little height, so the list doesn't grow past the screen)
+-                        if (mpg != null && ppl != null && !carDrivingOnly && (sel || !low)) Row(verticalAlignment = Alignment.CenterVertically, modifier = Modifier.padding(top = 2.dp)) {
++                        costs.getOrNull(i)?.takeIf { sel || !low }?.let { money -> Row(verticalAlignment = Alignment.CenterVertically, modifier = Modifier.padding(top = 2.dp)) {
+                             androidx.compose.material3.Icon(if (ev) androidx.compose.material.icons.Icons.Rounded.EvStation else androidx.compose.material.icons.Icons.Rounded.LocalGasStation, null, tint = c.sub, modifier = Modifier.size(14.dp))
+-                            Text("≈ " + formatMoney(engine.prefs, if (ev) r.len / 1609.344 / mpg * ppl / 100.0 else r.len / 1609.344 / mpg * 4.54609 * ppl / 100.0),
++                            Text("≈ " + formatMoney(engine.prefs, money),
+                                 color = c.text.copy(alpha = 0.8f), fontSize = 15.sp, maxLines = 1, overflow = TextOverflow.Ellipsis, modifier = Modifier.padding(start = 4.dp))
+-                        }
++                        } }
+                         LorryBadge(r)
+                         if (sel) LorryCheck(engine, r)
+                     }
 diff --git a/app/src/main/kotlin/com/headunit/launcher/ui/DockUi.kt b/app/src/main/kotlin/com/headunit/launcher/ui/DockUi.kt
-index 112bb9a..29f71c8 100644
+index efc4de1..e94eb3b 100644
 --- a/app/src/main/kotlin/com/headunit/launcher/ui/DockUi.kt
 +++ b/app/src/main/kotlin/com/headunit/launcher/ui/DockUi.kt
-@@ -381,7 +381,8 @@ internal fun DockAlertStrip(engine: NavEngine, car: Boolean = false, hide: Boole
+@@ -408,7 +408,8 @@ internal fun DockAlertStrip(engine: NavEngine, car: Boolean = false, hide: Boole
                  }
                  if ((a.kind == "camera" || a.kind == "mycam") && !car) Box(Modifier.padding(start = 10.dp)) { AlertDist(engine, ink) }
              }
@@ -1602,10 +1671,10 @@ index 112bb9a..29f71c8 100644
      }
  }
 diff --git a/app/src/main/kotlin/com/headunit/launcher/ui/NavPage.kt b/app/src/main/kotlin/com/headunit/launcher/ui/NavPage.kt
-index f5cdb50..5c4f2a4 100644
+index b60b340..4c02341 100644
 --- a/app/src/main/kotlin/com/headunit/launcher/ui/NavPage.kt
 +++ b/app/src/main/kotlin/com/headunit/launcher/ui/NavPage.kt
-@@ -214,7 +214,8 @@ internal fun BoxScope.RoutePreview(engine: NavEngine) {
+@@ -272,7 +272,8 @@ internal fun BoxScope.RoutePreview(engine: NavEngine) {
      val ev = engine.prefs.s(PreferenceKeys.FUEL_TYPE, "E10") == "EV"
      val mpg = engine.prefs.s(if (ev) "evmpk" else "fuelmpg", "").toDoubleOrNull()?.takeIf { it > 0 }
      val ppl = pricePence(engine.prefs.s(if (ev) "evppk" else "fuelppl", ""), ev, engine.prefs)
@@ -1614,8 +1683,8 @@ index f5cdb50..5c4f2a4 100644
 +        else if (mpg != null && ppl != null && selRoute != null)
          (if (ev) L.t("Charging about ") else L.t("Fuel about ")) + formatMoney(engine.prefs, 
              if (ev) selRoute.len / 1609.344 / mpg * ppl / 100.0 else selRoute.len / 1609.344 / mpg * 4.54609 * ppl / 100.0) else null
-     if (driving) ZonesRow(engine)
-@@ -677,7 +678,8 @@ internal fun ArrivalCard(engine: NavEngine, a: ArrivalInfo, modifier: Modifier =
+     if (driving) AvoidingRow(engine); ZonesRow(engine)
+@@ -749,7 +750,8 @@ internal fun ArrivalCard(engine: NavEngine, a: ArrivalInfo, modifier: Modifier =
                      modifier = Modifier.padding(start = 6.dp))
              }
          }
@@ -1625,20 +1694,20 @@ index f5cdb50..5c4f2a4 100644
              a.place?.let { p ->
                  var fav by remember { mutableStateOf(engine.places.isFavourite(p)) }
                  Pill(if (fav) L.t("Saved") else L.t("Save place"), fav, { fav = engine.places.toggleFavourite(p) },
-@@ -1218,7 +1220,7 @@ internal fun LiveFuelLine(engine: NavEngine, modifier: Modifier = Modifier, colu
+@@ -1321,7 +1323,7 @@ internal fun LiveFuelLine(engine: NavEngine, modifier: Modifier = Modifier, colu
      if (!engine.liveFuelOn()) return
      // (to the nearest 100 m: the line doesn't need redrawing for every metre)
      val driven = Math.round(engine.drivenThisRoute / 100.0) * 100.0
 -    val cost = engine.fuelCostOf(driven) ?: return
 +    val cost = engine.drivenCost() ?: return
      val c = LocalVw.current
+     val small = if (engine.isCar) 15.sp else 13.sp
      val ev = engine.prefs.s(PreferenceKeys.FUEL_TYPE, "E10") == "EV"
-     val costText = L.t("{0} so far", formatMoney(engine.prefs, cost))
 diff --git a/app/src/main/kotlin/com/headunit/launcher/ui/SettingsIndex.kt b/app/src/main/kotlin/com/headunit/launcher/ui/SettingsIndex.kt
-index ce23c75..1ae8831 100644
+index 3556ef0..dd1a95d 100644
 --- a/app/src/main/kotlin/com/headunit/launcher/ui/SettingsIndex.kt
 +++ b/app/src/main/kotlin/com/headunit/launcher/ui/SettingsIndex.kt
-@@ -314,6 +314,12 @@ private val allSettingsIndex = listOf(
+@@ -334,6 +334,12 @@ private val allSettingsIndex = listOf(
      SettingRef("Efficiency (km per kWh)", "Your usual mixed driving in mild weather.", "Your electric car", 11),
      SettingRef("Fuel economy (miles per gallon)", "", "Fuel cost on the route options", 11),
      SettingRef("Fuel use (litres per 100 km)", "", "Fuel cost on the route options", 11),
@@ -1651,7 +1720,7 @@ index ce23c75..1ae8831 100644
      SettingRef("Live fuel cost", "What the trip has cost so far, and the total when you arrive", "Live fuel cost", 11),
      SettingRef("Forget what it learned", "", "What your car has learned", 11),
      SettingRef("Update automatically", "Offline map data and town names update by themselves, on Wi-Fi or mobile data", "Downloaded areas", 12),
-@@ -362,6 +368,9 @@ private val allSettingsIndex = listOf(
+@@ -386,6 +392,9 @@ private val allSettingsIndex = listOf(
      SettingRef("Map test screen", "", "Map test screen", 15),
      SettingRef("Search results", "", "Search", 16),
      SettingRef("Search as I type", "Shows results while you type.", "Search", 16),
@@ -1662,39 +1731,40 @@ index ce23c75..1ae8831 100644
      SettingRef("API key", "Needed for online routes, accurate address search, live traffic and sharp satellite", "Map accounts", 16),
      SettingRef("Feedback or a problem", "Send a bug report or an idea, with the app version and your unit", "Feedback", 17),
 diff --git a/app/src/main/kotlin/com/headunit/launcher/ui/SettingsScreen.kt b/app/src/main/kotlin/com/headunit/launcher/ui/SettingsScreen.kt
-index da3319b..727ca1c 100644
+index 45282c8..806e883 100644
 --- a/app/src/main/kotlin/com/headunit/launcher/ui/SettingsScreen.kt
 +++ b/app/src/main/kotlin/com/headunit/launcher/ui/SettingsScreen.kt
-@@ -1471,6 +1471,28 @@ private fun FuelSection(prefs: Prefs, engine: NavEngine) {
-         val sym = try { cur.getSymbol(java.util.Locale.getDefault()) } catch (e: Exception) { cur.currencyCode }
-         SFieldItem(if (!small) L.t("Fuel price per litre ({0})", sym) else if (mi) L.t("Fuel price (pence per litre)") else L.t("Fuel price (cents per litre)"), prefs.s(PreferenceKeys.FUELPPL, ""), placeholder = if (small) L.t("e.g. 139.9") else "", number = true) { s -> prefs.put(PreferenceKeys.FUELPPL, s.filter { it.isDigit() || it == '.' || it == ',' }.take(6)) }
+@@ -1516,6 +1516,29 @@ private fun FuelSection(prefs: Prefs, engine: NavEngine) {
+         // (each is no use without the other)
+         OnBasics { SFieldItem(if (!small) L.t("Fuel price per litre ({0})", sym) else if (mi) L.t("Fuel price (pence per litre)") else L.t("Fuel price (cents per litre)"), prefs.s(PreferenceKeys.FUELPPL, ""), placeholder = if (small) L.t("e.g. 139.9") else "", number = true) { s -> prefs.put(PreferenceKeys.FUELPPL, s.filter { it.isDigit() || it == '.' || it == ',' }.take(6)) } }
      }
 +    if (prefs.s(PreferenceKeys.FUEL_TYPE, "E10") != "EV") {
-+        SGroup(L.t("Town and motorway economy"), footer = L.t("The fuel cost goes by how fast each part of the trip was driven: town up to about 20 mph on average, motorway from about 50, and a mix in between.")) {
-+            SToggle(prefs, L.t("Use two figures"), PreferenceKeys.MPG_TWO, true, L.t("Used instead of the single economy figure above"))
-+            SFieldItem(L.t("Town (miles per gallon)"), prefs.s(PreferenceKeys.MPG_TOWN, com.headunit.launcher.FuelUse.TOWN_MPG), placeholder = L.t("e.g. 25"), number = true) { s -> prefs.put(PreferenceKeys.MPG_TOWN, num(s).take(5)) }
-+            SFieldItem(L.t("Motorway (miles per gallon)"), prefs.s(PreferenceKeys.MPG_MOTORWAY, com.headunit.launcher.FuelUse.MOTORWAY_MPG), placeholder = L.t("e.g. 50"), number = true) { s -> prefs.put(PreferenceKeys.MPG_MOTORWAY, num(s).take(5)) }
-+        }
-+        SGroup(L.t("Price from your last fill-up"), footer = if (com.headunit.launcher.FuelFinder.configured(prefs)) null else L.t("Needs your Fuel Finder details, above.")) {
-+            SToggle(prefs, L.t("Set the price when I fill up"), PreferenceKeys.FUEL_AUTO_PRICE, true, L.t("After stopping at a petrol station for a couple of minutes with Android Auto, its price for your fuel becomes the fuel price above"))
++        // (with the page's basics, as the economy and price above are)
++        OnBasics { SGroup(L.own("Town and motorway economy"), footer = L.own("The fuel cost goes by how fast each part of the trip was driven: town up to about 20 mph on average, motorway from about 50, and a mix in between.")) {
++            SToggle(prefs, L.own("Use two figures"), PreferenceKeys.MPG_TWO, true, L.own("Used instead of the single economy figure above"))
++            SFieldItem(L.own("Town (miles per gallon)"), prefs.s(PreferenceKeys.MPG_TOWN, com.headunit.launcher.FuelUse.TOWN_MPG), placeholder = L.own("e.g. 25"), number = true) { s -> prefs.put(PreferenceKeys.MPG_TOWN, num(s).take(5)) }
++            SFieldItem(L.own("Motorway (miles per gallon)"), prefs.s(PreferenceKeys.MPG_MOTORWAY, com.headunit.launcher.FuelUse.MOTORWAY_MPG), placeholder = L.own("e.g. 50"), number = true) { s -> prefs.put(PreferenceKeys.MPG_MOTORWAY, num(s).take(5)) }
++        } }
++        OnBasics { SGroup(L.own("Price from your last fill-up"), footer = if (com.headunit.launcher.FuelFinder.configured(prefs)) null else L.own("Needs your Fuel Finder details, above.")) {
++            SToggle(prefs, L.own("Set the price when I fill up"), PreferenceKeys.FUEL_AUTO_PRICE, true, L.own("After stopping at a petrol station for a couple of minutes with Android Auto, its price for your fuel becomes the fuel price above"))
 +            val last = prefs.s(PreferenceKeys.FUEL_LAST_FILL, "")
-+            if (last.isNotBlank()) SNote(L.t("Last fill-up: {0}", last))
++            if (last.isNotBlank()) SNote(L.own("Last fill-up: {0}", last))
 +            val stop = prefs.s(PreferenceKeys.FUEL_STOP_NOTE, "")
-+            if (stop.isNotBlank()) SNote(L.t("Last stop near a petrol station: {0}", stop))
-+        }
-+        SGroup(L.t("Economy from your car")) {
-+            SToggle(prefs, L.t("Use the car's own economy"), PreferenceKeys.CAR_MPG_ON, true, L.t("Worked out from the car's fuel level and range, if it shares them with Android Auto. It's used instead of the figure you typed"))
-+            SFieldItem(L.t("Fuel tank size (litres)"), prefs.s(PreferenceKeys.TANK_LITRES, ""), placeholder = L.t("e.g. 54"), number = true) { s -> prefs.put(PreferenceKeys.TANK_LITRES, num(s).take(5)); prefs.put(PreferenceKeys.CAR_MPG, "") }
++            if (stop.isNotBlank()) SNote(L.own("Last stop near a petrol station: {0}", stop))
++        } }
++        OnMore(L.own("Economy from your car"), n = 2) { SGroup(L.own("Economy from your car")) {
++            SToggle(prefs, L.own("Use the car's own economy"), PreferenceKeys.CAR_MPG_ON, true, L.own("Worked out from the car's fuel level and range, if it shares them with Android Auto. It's used instead of the figure you typed"))
++            SFieldItem(L.own("Fuel tank size (litres)"), prefs.s(PreferenceKeys.TANK_LITRES, ""), placeholder = L.own("e.g. 54"), number = true) { s -> prefs.put(PreferenceKeys.TANK_LITRES, num(s).take(5)); prefs.put(PreferenceKeys.CAR_MPG, "") }
 +            val seen = prefs.s(PreferenceKeys.CAR_FUEL_SEEN, "")
 +            val got = prefs.s(PreferenceKeys.CAR_MPG, "").toDoubleOrNull()
-+            SNote(if (seen.isBlank()) L.t("Your car hasn't shared its fuel level or range yet, so the economy you typed is used.")
-+                else L.t("Last from your car: {0}", seen) + if (got == null) "" else ", " + (if (mi) L.t("{0} mpg", fmt1(got)) else "${fmt1(282.481 / got)} l/100 km"))
-+        }
++            SNote(if (seen.isBlank()) L.own("Your car hasn't shared its fuel level or range yet, so the economy you typed is used.")
++                else L.own("Last from your car: {0}", seen) + if (got == null) "" else ", " + (if (mi) L.own("{0} mpg", fmt1(got)) else "${fmt1(282.481 / got)} l/100 km"))
++        } }
 +    }
-     EvLearnedGroup(prefs, engine)
+     OnMore(L.t("What your car has learned"), n = 0) { EvLearnedGroup(prefs, engine) }
      // (ZarulOfficial #316)
      SGroup(L.t("Live fuel cost")) {
-@@ -1863,6 +1885,8 @@ private fun KeysSection(prefs: Prefs, engine: NavEngine) {
+@@ -1933,6 +1956,8 @@ private fun KeysSection(prefs: Prefs, engine: NavEngine) {
              if (st.isNotBlank()) SNote(st)
          }
      }
@@ -1703,7 +1773,7 @@ index da3319b..727ca1c 100644
      // Horizon Maps on Play: the keys are the app's own (Plus) or not needed (the free OpenStreetMap version), so there's nothing to paste
      if (com.headunit.launcher.Plus.offered) {
          SGroup(L.t("Map accounts")) {
-@@ -1878,6 +1902,66 @@ private fun KeysSection(prefs: Prefs, engine: NavEngine) {
+@@ -1948,6 +1973,66 @@ private fun KeysSection(prefs: Prefs, engine: NavEngine) {
      }
  }
  
@@ -1714,14 +1784,14 @@ index da3319b..727ca1c 100644
 +    var said by remember { mutableStateOf("") }
 +    var busy by remember { mutableStateOf(false) }
 +    val key = prefs.s(PreferenceKeys.NH_KEY, "")
-+    SGroup(L.t("National Highways (England)"), footer = L.t("Free from developer.data.nationalhighways.co.uk: subscribe to Speed Managed Areas and to Road and Lane Closures, and paste your key. Covers motorways and major A-roads in England, where the electronic signs are set. The signs on the road always come first.") + "\n" + "Powered by National Highways' Transport Data Feeds") {
-+        SFieldItem(L.t("National Highways key"), key, L.t("Kept on this phone, and left out of backups unless you include API keys"), placeholder = L.t("Paste the key"), password = true) { prefs.put(PreferenceKeys.NH_KEY, it.trim()); com.headunit.launcher.NhRoads.forget(); said = "" }
++    SGroup(L.own("National Highways (England)"), footer = L.own("Free from developer.data.nationalhighways.co.uk: subscribe to Speed Managed Areas and to Road and Lane Closures, and paste your key. Covers motorways and major A-roads in England, where the electronic signs are set. The signs on the road always come first.") + "\n" + "Powered by National Highways' Transport Data Feeds") {
++        SFieldItem(L.own("National Highways key"), key, L.own("Kept on this phone, and left out of backups unless you include API keys"), placeholder = L.t("Paste the key"), password = true) { prefs.put(PreferenceKeys.NH_KEY, it.trim()); com.headunit.launcher.NhRoads.forget(); said = "" }
 +        if (key.isNotBlank()) {
-+            SToggle(prefs, L.t("Temporary limits and closures"), PreferenceKeys.NH_ON, true, L.t("A temporary limit on your route replaces the usual one. Motorway lane closures that National Highways doesn't have stay on the map but aren't announced"))
-+            SToggle(prefs, L.t("Also use unconfirmed limits"), PreferenceKeys.NH_LATER, false, L.t("Limits that are due now by their hours, but that National Highways hasn't confirmed. More of them, and some may not be there"))
++            SToggle(prefs, L.own("Temporary limits and closures"), PreferenceKeys.NH_ON, true, L.own("A temporary limit on your route replaces the usual one. Motorway lane closures that National Highways doesn't have stay on the map but aren't announced"))
++            SToggle(prefs, L.own("Also use unconfirmed limits"), PreferenceKeys.NH_LATER, false, L.own("Limits that are due now by their hours, but that National Highways hasn't confirmed. More of them, and some may not be there"))
 +            val found = prefs.s(PreferenceKeys.NH_FOUND, "")
-+            if (found.isNotBlank()) SNote(L.t("Limits found on your last route, at {0}", found.substringBefore('\n')) + "\n" + found.substringAfter('\n').ifBlank { L.t("None") })
-+            SItem(L.t("Test the key"), said.ifBlank { com.headunit.launcher.NhRoads.status.ifBlank { L.t("Checks both lists. It takes about 15 seconds") } }) {
++            if (found.isNotBlank()) SNote(L.own("Limits found on your last route, at {0}", found.substringBefore('\n')) + "\n" + found.substringAfter('\n').ifBlank { L.own("None") })
++            SItem(L.own("Test the key"), said.ifBlank { com.headunit.launcher.NhRoads.status.ifBlank { L.own("Checks both lists. It takes about 15 seconds") } }) {
 +                SButton(if (busy) L.t("Checking…") else L.t("Test"), primary = true) {
 +                    if (!busy) { busy = true; said = ""; scope.launch {
 +                        said = kotlinx.coroutines.withContext(kotlinx.coroutines.Dispatchers.IO) { com.headunit.launcher.NhRoads.check(prefs.s(PreferenceKeys.NH_KEY, "")) }
@@ -1742,21 +1812,21 @@ index da3319b..727ca1c 100644
 +    var busy by remember { mutableStateOf(false) }
 +    var problem by remember { mutableStateOf("") }
 +    val on = prefs.s(PreferenceKeys.HA_HOOKS, "").isNotBlank()
-+    SGroup(L.t("Home Assistant"), footer = L.t("Sends your trip to your own Home Assistant: on a trip, heading home, arrival time, minutes left, traffic delay, fuel and more. Only names you saved are sent, never an address.")) {
++    SGroup(L.own("Home Assistant"), footer = L.own("Sends your trip to your own Home Assistant: on a trip, heading home, arrival time, minutes left, traffic delay, fuel and more. Only names you saved are sent, never an address.")) {
 +        if (on) {
-+            SItem(L.t("Connected"), com.headunit.launcher.HaLink.status.ifBlank { L.t("Look for the device Horizon Nav, under Mobile App") }) {
-+                SButton(L.t("Disconnect"), danger = true) { com.headunit.launcher.HaLink.disconnect(prefs) }
++            SItem(L.own("Connected"), com.headunit.launcher.HaLink.status.ifBlank { L.own("Look for the device Horizon Nav, under Mobile App") }) {
++                SButton(L.own("Disconnect"), danger = true) { com.headunit.launcher.HaLink.disconnect(prefs) }
 +            }
 +        } else {
-+            SFieldItem(L.t("Home Assistant address"), url, L.t("Your Nabu Casa address"), placeholder = "https://….ui.nabu.casa") { url = it }
-+            SFieldItem(L.t("Long-lived access token"), token, L.t("In Home Assistant: your profile, Security, Create token. It's used once to connect and isn't kept, so you can delete it there afterwards"), placeholder = L.t("Paste the token"), password = true) { token = it }
-+            SItem(L.t("Connect to Home Assistant"), problem.ifBlank { com.headunit.launcher.HaLink.status.ifBlank { null } }) {
-+                SButton(if (busy) L.t("Connecting…") else L.t("Connect"), primary = true) {
++            SFieldItem(L.own("Home Assistant address"), url, L.own("Your Nabu Casa address"), placeholder = "https://….ui.nabu.casa") { url = it }
++            SFieldItem(L.own("Long-lived access token"), token, L.own("In Home Assistant: your profile, Security, Create token. It's used once to connect and isn't kept, so you can delete it there afterwards"), placeholder = L.own("Paste the token"), password = true) { token = it }
++            SItem(L.own("Connect to Home Assistant"), problem.ifBlank { com.headunit.launcher.HaLink.status.ifBlank { null } }) {
++                SButton(if (busy) L.own("Connecting…") else L.own("Connect"), primary = true) {
 +                    if (!busy) { busy = true; problem = ""; scope.launch {
 +                        val err = kotlinx.coroutines.withContext(kotlinx.coroutines.Dispatchers.IO) {
 +                            try { com.headunit.launcher.HaLink.connect(prefs, url, token); "" }
-+                            catch (e: java.net.UnknownHostException) { L.t("That address wasn't found") }
-+                            catch (e: Exception) { e.message ?: L.t("Couldn't reach Home Assistant") }
++                            catch (e: java.net.UnknownHostException) { L.own("That address wasn't found") }
++                            catch (e: Exception) { e.message ?: L.own("Couldn't reach Home Assistant") }
 +                        }
 +                        problem = err; busy = false
 +                        if (err.isBlank()) { token = ""; url = "" }
@@ -1771,7 +1841,7 @@ index da3319b..727ca1c 100644
  
  @Composable
 diff --git a/app/src/main/kotlin/com/headunit/launcher/ui/TurnExtras.kt b/app/src/main/kotlin/com/headunit/launcher/ui/TurnExtras.kt
-index 22620f0..629eec5 100644
+index b527aa4..4a5e78d 100644
 --- a/app/src/main/kotlin/com/headunit/launcher/ui/TurnExtras.kt
 +++ b/app/src/main/kotlin/com/headunit/launcher/ui/TurnExtras.kt
 @@ -209,7 +209,8 @@ internal fun FasterStrip(engine: NavEngine, modifier: Modifier = Modifier, edge:
