@@ -12,6 +12,248 @@ index 86bcb99..fdf963e 100644
          }
          release {
              isMinifyEnabled = true
+diff --git a/app/src/main/AndroidManifest.xml b/app/src/main/AndroidManifest.xml
+index 3cf1f41..8f821af 100644
+--- a/app/src/main/AndroidManifest.xml
++++ b/app/src/main/AndroidManifest.xml
+@@ -129,6 +129,13 @@
+             </intent-filter>
+         </activity>
+ 
++        <!-- what was paid at a fill-up: opened from its notification or Settings -->
++        <activity
++            android:name=".FillActivity"
++            android:exported="false"
++            android:excludeFromRecents="true"
++            android:theme="@android:style/Theme.DeviceDefault.Dialog" />
++
+         <service
+             android:name=".PackDownloadService"
+             android:exported="false"
+diff --git a/app/src/main/kotlin/com/headunit/launcher/CarLog.kt b/app/src/main/kotlin/com/headunit/launcher/CarLog.kt
+new file mode 100644
+index 0000000..43c5fc3
+--- /dev/null
++++ b/app/src/main/kotlin/com/headunit/launcher/CarLog.kt
+@@ -0,0 +1,115 @@
++package com.headunit.launcher
++
++import org.json.JSONArray
++import org.json.JSONObject
++
++/** One fill-up, as typed after it: what was paid and the price; the litres follow. [odo]: miles on the dashboard, 0 when not known. */
++internal data class Fill(val id: Long, val station: String, val pence: Double, val total: Double, val full: Boolean,
++    val odo: Int = 0, val odoTyped: Boolean = false) {
++    val litres: Double get() = if (pence > 0) total * 100.0 / pence else 0.0
++}
++
++/** The sums and the records, with no Android in them, so they can be tested on their own. */
++internal object CarLogData {
++    private const val METRES_PER_MILE = 1609.344
++    private const val LITRES_PER_GALLON = 4.54609
++    private fun round(v: Double, k: Double = 100.0) = Math.round(v * k) / k
++
++    /** A fill-up stopped at a station but not yet answered: its time and station, and the price there (0: not known). */
++    data class Pending(val id: Long, val station: String, val pence: Double) {
++        fun write(): String = JSONObject().put("id", id).put("st", station).put("p", pence).toString()
++        companion object {
++            fun read(s: String): Pending? = try { val o = JSONObject(s); Pending(o.getLong("id"), o.optString("st"), o.optDouble("p", 0.0)) } catch (e: Exception) { null }
++        }
++    }
++
++    /** "54.32" or "54,32" as a number above zero, or null. */
++    fun number(typed: String): Double? = typed.trim().replace(',', '.').toDoubleOrNull()?.takeIf { it > 0 && it < 10_000_000 }
++
++    /**
++     * The dashboard mileage now, for the form to suggest: the last one saved plus the drives recorded since. It reads low when a
++     * drive was missed, so it can be typed over. Null before any mileage has been saved.
++     */
++    fun estimateOdo(fills: List<Fill>, trips: List<Trip>, now: Long): Int? {
++        val last = fills.filter { it.odo > 0 && it.id < now }.maxByOrNull { it.id } ?: return null
++        val metres = trips.filter { it.car && it.start >= last.id && it.start < now }.sumOf { it.dist }
++        return last.odo + Math.round(metres / METRES_PER_MILE).toInt()
++    }
++
++    /**
++     * Miles per gallon between the newest full tank and the full one before it: all that went in after the earlier one, over the
++     * miles between them. Null until there are two full tanks with a mileage, or when the figure makes no sense.
++     */
++    fun mpg(fills: List<Fill>): Double? {
++        val sorted = fills.sortedBy { it.id }
++        val end = sorted.indexOfLast { it.full && it.odo > 0 }
++        if (end <= 0) return null
++        var start = end - 1
++        while (start >= 0 && !(sorted[start].full && sorted[start].odo > 0)) start--
++        if (start < 0) return null
++        val litres = sorted.subList(start + 1, end + 1).sumOf { it.litres }
++        val miles = sorted[end].odo - sorted[start].odo
++        if (litres <= 0 || miles <= 0) return null
++        return (miles / (litres / LITRES_PER_GALLON)).takeIf { it in 5.0..150.0 }?.let { round(it, 10.0) }
++    }
++
++    fun write(fills: List<Fill>): String = JSONArray().apply {
++        fills.forEach { put(JSONObject().put("id", it.id).put("st", it.station).put("p", it.pence).put("t", it.total).put("f", it.full).put("o", it.odo).put("ot", it.odoTyped)) }
++    }.toString()
++
++    fun read(s: String): List<Fill> = try {
++        val a = JSONArray(s)
++        (0 until a.length()).mapNotNull {
++            try { val o = a.getJSONObject(it); Fill(o.getLong("id"), o.optString("st"), o.getDouble("p"), o.getDouble("t"), o.getBoolean("f"), o.optInt("o"), o.optBoolean("ot")) }
++            catch (e: Exception) { null }
++        }
++    } catch (e: Exception) { emptyList() }
++
++    /** What Home Assistant is sent for a drive. A later one with the same id takes the place of an earlier one. */
++    fun tripEvent(t: Trip): JSONObject = JSONObject().put("id", "trip-${t.start}").put("start", HaData.iso(t.start)).put("end", HaData.iso(t.end))
++        .put("miles", round(t.dist / METRES_PER_MILE)).put("driving_minutes", Math.round(t.moving / 60.0))
++        .put("from", t.from.ifBlank { "Somewhere else" }).put("to", t.toLabel.ifBlank { "Somewhere else" }).put("routed", t.routed)
++        .put("estimated_fuel_cost", t.cost?.let { round(it) } ?: JSONObject.NULL)
++
++    fun fillEvent(f: Fill, mpg: Double?): JSONObject = JSONObject().put("id", "fill-${f.id}").put("time", HaData.iso(f.id)).put("station", f.station)
++        .put("litres", round(f.litres)).put("price_per_litre_pence", f.pence).put("total_gbp", round(f.total)).put("full_tank", f.full)
++        .put("odometer_miles", if (f.odo > 0) f.odo else JSONObject.NULL).put("odometer_typed", f.odoTyped)
++        .put("mpg_since_last_full", mpg ?: JSONObject.NULL)
++
++    // ---- what is still to be sent ----
++    const val OUTBOX_MAX = 200
++    /** The waiting list with [data] added as [event]: it takes the place of an earlier one of the same id still waiting. */
++    fun queued(outbox: String, event: String, data: JSONObject): String {
++        val id = data.optString("id")
++        val keep = entries(outbox).filterNot { it.getString("e") == event && it.getJSONObject("d").optString("id") == id }
++        return JSONArray().apply { (keep + JSONObject().put("e", event).put("d", data)).takeLast(OUTBOX_MAX).forEach { put(it) } }.toString()
++    }
++
++    fun entries(outbox: String): List<JSONObject> = try {
++        val a = JSONArray(outbox)
++        (0 until a.length()).mapNotNull { a.optJSONObject(it)?.takeIf { o -> o.has("e") && o.has("d") } }
++    } catch (e: Exception) { emptyList() }
++
++    /** The waiting list without the one just sent (a newer version of it queued meanwhile stays). */
++    fun sent(outbox: String, entry: JSONObject): String =
++        JSONArray().apply { entries(outbox).filterNot { it.toString() == entry.toString() }.forEach { put(it) } }.toString()
++
++    /** A drive the car screen went off in the middle of, to carry on if it's back within five minutes. */
++    fun resumes(savedAt: Long, now: Long): Boolean = now - savedAt in 0..5 * 60_000L
++}
++
++/** The fill-ups kept on the phone, and the one waiting to be answered. */
++internal object CarLog {
++    fun fills(prefs: Prefs): List<Fill> = CarLogData.read(prefs.s(PreferenceKeys.FILL_LOG, ""))
++    fun pending(prefs: Prefs): CarLogData.Pending? = CarLogData.Pending.read(prefs.s(PreferenceKeys.FILL_PENDING, ""))
++
++    /** Kept, and sent to Home Assistant if connected. Returns the mpg since the last full tank, when this fill-up gives one. */
++    fun save(prefs: Prefs, f: Fill): Double? {
++        val all = (fills(prefs).filterNot { it.id == f.id } + f).sortedBy { it.id }.takeLast(100)
++        prefs.put(PreferenceKeys.FILL_LOG, CarLogData.write(all))
++        prefs.put(PreferenceKeys.FILL_PENDING, "")
++        val mpg = if (f.full && f.odo > 0) CarLogData.mpg(all) else null
++        HaLink.record(prefs, "horizon_nav_fill_up", CarLogData.fillEvent(f, mpg))
++        return mpg
++    }
++}
+diff --git a/app/src/main/kotlin/com/headunit/launcher/FillActivity.kt b/app/src/main/kotlin/com/headunit/launcher/FillActivity.kt
+new file mode 100644
+index 0000000..8e093a2
+--- /dev/null
++++ b/app/src/main/kotlin/com/headunit/launcher/FillActivity.kt
+@@ -0,0 +1,97 @@
++package com.headunit.launcher
++
++import android.app.Activity
++import android.app.Notification
++import android.app.NotificationChannel
++import android.app.NotificationManager
++import android.app.PendingIntent
++import android.content.Context
++import android.content.Intent
++import android.os.Build
++import android.os.Bundle
++import android.text.InputType
++import android.view.WindowManager
++import android.widget.Button
++import android.widget.CheckBox
++import android.widget.EditText
++import android.widget.LinearLayout
++import android.widget.ScrollView
++import android.widget.TextView
++import android.widget.Toast
++
++/** The notification after a stop at a petrol station, asking what was paid. */
++internal object FillPrompt {
++    private const val CHANNEL = "fillups"
++    private const val ID = 7421
++
++    fun ask(ctx: Context, prefs: Prefs, pending: CarLogData.Pending) {
++        prefs.put(PreferenceKeys.FILL_PENDING, pending.write())
++        try {
++            val nm = ctx.getSystemService(Context.NOTIFICATION_SERVICE) as NotificationManager
++            if (Build.VERSION.SDK_INT >= 26 && nm.getNotificationChannel(CHANNEL) == null)
++                nm.createNotificationChannel(NotificationChannel(CHANNEL, L.own("Fill-ups"), NotificationManager.IMPORTANCE_DEFAULT))
++            val open = PendingIntent.getActivity(ctx, ID, Intent(ctx, FillActivity::class.java), PendingIntent.FLAG_UPDATE_CURRENT or PendingIntent.FLAG_IMMUTABLE)
++            val b = if (Build.VERSION.SDK_INT >= 26) Notification.Builder(ctx, CHANNEL) else { @Suppress("DEPRECATION") Notification.Builder(ctx) }
++            nm.notify(ID, b.setSmallIcon(R.drawable.ic_stat_nav).setContentTitle(L.own("Filled up at {0}?", pending.station))
++                .setContentText(L.own("Once parked, tap to enter what you paid")).setContentIntent(open).setAutoCancel(true).setOnlyAlertOnce(true).build())
++        } catch (_: Exception) { }   // (notifications off: it waits in Settings > Fuel)
++    }
++
++    fun done(ctx: Context) {
++        try { (ctx.getSystemService(Context.NOTIFICATION_SERVICE) as NotificationManager).cancel(ID) } catch (_: Exception) { }
++    }
++}
++
++/** The fill-up form, on the phone: what was paid, with the rest filled in. */
++class FillActivity : Activity() {
++    override fun onCreate(saved: Bundle?) {
++        super.onCreate(saved)
++        val prefs = Prefs(applicationContext)
++        val pending = CarLog.pending(prefs)
++        val id = pending?.id ?: System.currentTimeMillis()
++        val trips = TripStore(prefs).all()
++        val suggested = CarLogData.estimateOdo(CarLog.fills(prefs), trips, System.currentTimeMillis())?.toString().orEmpty()
++        val price = pending?.pence?.takeIf { it > 0 }?.let { String.format(java.util.Locale.US, "%.1f", it) } ?: prefs.s(PreferenceKeys.FUELPPL, "")
++
++        val pad = (20 * resources.displayMetrics.density).toInt()
++        val box = LinearLayout(this).apply { orientation = LinearLayout.VERTICAL; setPadding(pad, pad, pad, pad) }
++        fun label(text: String) = TextView(this).apply { this.text = text; setPadding(0, pad / 2, 0, 0) }.also { box.addView(it) }
++        fun field(value: String, type: Int) = EditText(this).apply { inputType = type; setSingleLine(); setText(value) }.also { box.addView(it) }
++        val decimal = InputType.TYPE_CLASS_NUMBER or InputType.TYPE_NUMBER_FLAG_DECIMAL
++        label(L.own("Total paid (£)"))
++        val total = field("", decimal)
++        label(L.own("Price per litre (pence)"))
++        val pence = field(price, decimal)
++        label(L.own("Dashboard mileage (optional)"))
++        val odo = field(suggested, InputType.TYPE_CLASS_NUMBER)
++        if (suggested.isNotBlank()) label(L.own("Worked out from your recorded drives: type over it with the dashboard figure if you can"))
++        val full = CheckBox(this).apply { text = L.own("Filled to the top"); isChecked = true }
++        box.addView(full)
++
++        box.addView(Button(this).apply {
++            text = L.own("Save")
++            setOnClickListener {
++                val t = CarLogData.number(total.text.toString())
++                val p = CarLogData.number(pence.text.toString())
++                if (t == null) { total.error = L.own("Enter what you paid"); return@setOnClickListener }
++                if (p == null) { pence.error = L.own("Enter the price"); return@setOnClickListener }
++                val miles = odo.text.toString().trim()
++                val f = Fill(id, pending?.station.orEmpty(), p, t, full.isChecked, miles.toIntOrNull() ?: 0, miles.isNotBlank() && miles != suggested)
++                val mpg = CarLog.save(prefs, f)
++                FillPrompt.done(this@FillActivity)
++                val said = L.own("Saved: {0} litres", String.format(java.util.Locale.US, "%.1f", f.litres)) +
++                    if (mpg == null) "" else ", " + L.own("{0} mpg since your last full tank", mpg)
++                Toast.makeText(applicationContext, said, Toast.LENGTH_LONG).show()
++                finish()
++            }
++        })
++        if (pending != null) box.addView(Button(this).apply {
++            text = L.own("I didn't fill up")
++            setOnClickListener { prefs.put(PreferenceKeys.FILL_PENDING, ""); FillPrompt.done(this@FillActivity); finish() }
++        })
++        title = if (pending?.station.isNullOrBlank()) L.own("Fill-up") else L.own("Fill-up at {0}", pending!!.station)
++        setContentView(ScrollView(this).apply { addView(box) })
++        window.setSoftInputMode(WindowManager.LayoutParams.SOFT_INPUT_STATE_VISIBLE or WindowManager.LayoutParams.SOFT_INPUT_ADJUST_RESIZE)
++        total.requestFocus()
++    }
++}
 diff --git a/app/src/main/kotlin/com/headunit/launcher/FuelUse.kt b/app/src/main/kotlin/com/headunit/launcher/FuelUse.kt
 new file mode 100644
 index 0000000..1777adb
@@ -52,10 +294,10 @@ index 0000000..1777adb
 +}
 diff --git a/app/src/main/kotlin/com/headunit/launcher/HaLink.kt b/app/src/main/kotlin/com/headunit/launcher/HaLink.kt
 new file mode 100644
-index 0000000..195a0ee
+index 0000000..d7604f0
 --- /dev/null
 +++ b/app/src/main/kotlin/com/headunit/launcher/HaLink.kt
-@@ -0,0 +1,233 @@
+@@ -0,0 +1,259 @@
 +package com.headunit.launcher
 +
 +import android.content.Context
@@ -188,6 +430,7 @@ index 0000000..195a0ee
 +    fun disconnect(prefs: Prefs) {
 +        prefs.put(PreferenceKeys.HA_HOOKS, "")
 +        synchronized(told) { told.clear() }
++        synchronized(outboxLock) { prefs.put(PreferenceKeys.HA_OUTBOX, "") }
 +        status = ""
 +    }
 +
@@ -225,6 +468,31 @@ index 0000000..195a0ee
 +                // (never the address: it's private, so it isn't in the app's own error log either)
 +                status = L.own("Couldn't reach Home Assistant. It keeps trying")
 +            } finally { sending = false }
++        }
++    }
++
++    private val outboxLock = Any()
++    /** A finished drive or a fill-up, for Home Assistant to keep: held on the phone until it has arrived. */
++    internal fun record(prefs: Prefs, event: String, data: JSONObject) {
++        if (!connected(prefs)) return
++        synchronized(outboxLock) { prefs.put(PreferenceKeys.HA_OUTBOX, CarLogData.queued(prefs.s(PreferenceKeys.HA_OUTBOX, ""), event, data)) }
++        flush(prefs)
++    }
++
++    @Volatile private var flushFailedAt = 0L
++    /** Sends what is waiting, oldest first. Never waits. */
++    internal fun flush(prefs: Prefs, now: Boolean = true) {
++        if (!connected(prefs) || Net.offline || prefs.s(PreferenceKeys.HA_OUTBOX, "").length < 3) return
++        if (!now && flushFailedAt > 0L && android.os.SystemClock.elapsedRealtime() - flushFailedAt < 60_000L) return
++        io.execute {
++            try {
++                while (true) {
++                    val next = synchronized(outboxLock) { CarLogData.entries(prefs.s(PreferenceKeys.HA_OUTBOX, "")).firstOrNull() } ?: break
++                    post(prefs, JSONObject().put("type", "fire_event").put("data", JSONObject().put("event_type", next.getString("e")).put("event_data", next.getJSONObject("d"))))
++                    synchronized(outboxLock) { prefs.put(PreferenceKeys.HA_OUTBOX, CarLogData.sent(prefs.s(PreferenceKeys.HA_OUTBOX, ""), next)) }
++                }
++                flushFailedAt = 0L
++            } catch (e: Exception) { flushFailedAt = android.os.SystemClock.elapsedRealtime() }
 +        }
 +    }
 +
@@ -343,10 +611,20 @@ index b083ae1..b624204 100644
       * A spoken command in Dutch, German, French or Spanish, with its key words turned into the English ones the voice commands
       * look for ("naar huis" becomes "go home", "nächste Tankstelle" becomes "find fuel"). English is returned as it is.
 diff --git a/app/src/main/kotlin/com/headunit/launcher/NavEngine.kt b/app/src/main/kotlin/com/headunit/launcher/NavEngine.kt
-index 078be9f..027e488 100644
+index 078be9f..5cd452e 100644
 --- a/app/src/main/kotlin/com/headunit/launcher/NavEngine.kt
 +++ b/app/src/main/kotlin/com/headunit/launcher/NavEngine.kt
-@@ -647,6 +647,16 @@ class NavEngine(private val ctx: Context, val prefs: Prefs, val map: MapBinding)
+@@ -619,6 +619,9 @@ class NavEngine(private val ctx: Context, val prefs: Prefs, val map: MapBinding)
+     private var tripTop = 0.0
+     private var tripLast: LL? = null
+     private var tripDest = ""
++    private var tripStartPos: LL? = null
++    private var tripFuel0 = 0.0
++    private var tripRouted = false
+ 
+     init {
+         // (once: the map data, key and settings a version from before the MapLibre map left on the device are deleted)
+@@ -647,6 +650,17 @@ class NavEngine(private val ctx: Context, val prefs: Prefs, val map: MapBinding)
          Overpass.fileWays = { p, hd -> LimitFiles.waysNear(ctx, p, hd) }
          // the phone and car screens share the trip (joined a moment after start, once this engine is fully set up)
          scope.launch { delay(1500); RouteSync.register(this@NavEngine) }
@@ -355,6 +633,7 @@ index 078be9f..027e488 100644
 +            while (true) {
 +                try { tendRoadLimits() } catch (e: kotlinx.coroutines.CancellationException) { throw e } catch (e: Exception) { }
 +                try { watchFill() } catch (e: kotlinx.coroutines.CancellationException) { throw e } catch (e: Exception) { }
++                try { HaLink.flush(prefs, now = false) } catch (e: Exception) { }
 +                // (with both screens on, the car's tells it: they share the trip, but not to the second)
 +                try { if (HaLink.connected(prefs) && (isCar || !RouteSync.carConnected())) HaLink.tell(prefs, haTrip()) } catch (e: Exception) { }
 +                delay(5000)
@@ -363,7 +642,7 @@ index 078be9f..027e488 100644
          // a place sent from your phone (Settings > Places & trips): looked for shortly after starting, then every minute
          scope.launch {
              delay(6000)
-@@ -1013,6 +1023,7 @@ class NavEngine(private val ctx: Context, val prefs: Prefs, val map: MapBinding)
+@@ -1013,6 +1027,7 @@ class NavEngine(private val ctx: Context, val prefs: Prefs, val map: MapBinding)
      fun shutdown() {
          // (first: the glide runs on the screen's own refresh, not in the scope cancelled below, so it has to be told, #734)
          closed = true
@@ -371,7 +650,7 @@ index 078be9f..027e488 100644
          RouteSync.unregister(this)
          stopLocation(); simJob?.cancel(); tts?.shutdown(); try { clearVia() } catch (e: Exception) { }
          // everything this engine had running (its timers and lookups) stops with it: the car screen makes a new
-@@ -1738,10 +1749,13 @@ class NavEngine(private val ctx: Context, val prefs: Prefs, val map: MapBinding)
+@@ -1738,10 +1753,13 @@ class NavEngine(private val ctx: Context, val prefs: Prefs, val map: MapBinding)
          // Keep collecting genuine GPS while the demo owns the displayed position. Do not feed it
          // through onPosition(), which would compete with the simulated vehicle.
          if (simMode != 0) return
@@ -386,7 +665,7 @@ index 078be9f..027e488 100644
          if (speed > tripMax) tripMax = speed
          try { evLearnTick(l, cur, speed, now) } catch (e: Exception) { }
          val firstFix = fix == null
-@@ -1957,12 +1971,164 @@ class NavEngine(private val ctx: Context, val prefs: Prefs, val map: MapBinding)
+@@ -1957,12 +1975,168 @@ class NavEngine(private val ctx: Context, val prefs: Prefs, val map: MapBinding)
      /** Switched on, and the economy and price set (Settings › Fuel), so there's something to work it out from. */
      fun liveFuelOn(): Boolean = prefs.b(PreferenceKeys.LIVE_FUEL, false) && fuelCostOf(1000.0) != null
      /** The fuel (or charging) for [metres] of driving, from the economy and pump price in Settings, or null if they're not set. */
@@ -511,7 +790,10 @@ index 078be9f..027e488 100644
 +            prefs.put(PreferenceKeys.FUEL_STOP_NOTE, L.own("{0}, {1} m away, {2} min", near.first.name.ifBlank { near.first.brand }, Math.round(near.second), mins))
 +        }
 +        if (filled == null || here == null) return
-+        val p = withContext(Dispatchers.IO) { FuelFinder.priceOf(ctx, here.id, prefs.s(PreferenceKeys.FUEL_TYPE, "E10")) } ?: return
++        val p = withContext(Dispatchers.IO) { FuelFinder.priceOf(ctx, here.id, prefs.s(PreferenceKeys.FUEL_TYPE, "E10")) }
++        // what was paid is asked for on the phone, to answer once parked (with no price there, it can be typed)
++        FillPrompt.ask(ctx, prefs, CarLogData.Pending(System.currentTimeMillis(), here.name.ifBlank { here.brand }, p?.pence ?: 0.0))
++        if (p == null) return
 +        val pence = String.format(java.util.Locale.US, "%.1f", p.pence)
 +        prefs.put(PreferenceKeys.FUELPPL, pence)
 +        prefs.put(PreferenceKeys.FUEL_LAST_FILL, here.name.ifBlank { here.brand } + ", " + java.text.SimpleDateFormat("d MMM", java.util.Locale.UK).format(java.util.Date()))
@@ -540,6 +822,7 @@ index 078be9f..027e488 100644
 +    private fun leaveCar() {
 +        if (!isCar) return
 +        CarData.fuelPct = null; CarData.rangeM = null
++        try { saveOpenTrip() } catch (e: Exception) { }
 +        fillWatch.leaving()?.let { if (fillOn) prefs.put(PreferenceKeys.FUEL_LEFT_AT, "$it|${System.currentTimeMillis()}|${fillWatch.stoppedFor(android.os.SystemClock.elapsedRealtime())}") }
 +        val t = haTrip()
 +        // (always told from here: with the phone's screen off, Android can pause the app before the phone's own turn comes. A trip the
@@ -553,7 +836,7 @@ index 078be9f..027e488 100644
      /** How far you've really driven since this route started (by GPS, not the route's length). */
      val drivenThisRoute: Double get() = if (navStartMs > 0) max(0.0, tripDist - navStartDist) else 0.0
  
-@@ -4184,7 +4350,7 @@ class NavEngine(private val ctx: Context, val prefs: Prefs, val map: MapBinding)
+@@ -4184,7 +4358,7 @@ class NavEngine(private val ctx: Context, val prefs: Prefs, val map: MapBinding)
          // the other screen (phone or car) follows onto the same trip
          if (!trying) dest?.let { d -> try { RouteSync.started(this, d, via) } catch (e: Exception) { } }
          said.clear(); lastIdx = 0; initialRouteSnapPending = true; zoomOffset = 0.0
@@ -562,7 +845,7 @@ index 078be9f..027e488 100644
          try { startDriven() } catch (e: Exception) { }
          lastFasterCheck = System.currentTimeMillis(); faster = null; lastTrafficAt = 0L
          if (!trying) dest?.let { d -> prefs.put(PreferenceKeys.RESUME, org.json.JSONObject().put("n", d.name).put("s", d.sub).put("la", d.pos.lat).put("lo", d.pos.lon).put("t", System.currentTimeMillis()).toString()) }
-@@ -4722,7 +4888,7 @@ class NavEngine(private val ctx: Context, val prefs: Prefs, val map: MapBinding)
+@@ -4722,7 +4896,7 @@ class NavEngine(private val ctx: Context, val prefs: Prefs, val map: MapBinding)
      /** While navigating a TomTom route: the posted limit for exactly where you are on it, updated with every GPS fix. */
      private fun applyRouteLimit(r: Route, prog: Double, p: Fix) {
          if (!limitsOn()) return
@@ -571,7 +854,7 @@ index 078be9f..027e488 100644
          // a few metres ahead, to make up for the GPS being about a second behind. On the car screen more: the car's position comes
          // every second or two and the picture is a moment late reaching the screen, so the new limit showed well after the sign (timblr1989, #494)
          val lead = if (isCar) 1.5 + min(carGapMs / 2000.0, 1.5) - 0.4 else 0.4
-@@ -4784,7 +4950,7 @@ class NavEngine(private val ctx: Context, val prefs: Prefs, val map: MapBinding)
+@@ -4784,7 +4958,7 @@ class NavEngine(private val ctx: Context, val prefs: Prefs, val map: MapBinding)
          showNextLimit(r, at, nx, secs, osm)
          routeLimitAt = System.currentTimeMillis(); routeLimitShown = true
          pendHits = 0; pendLimit = -2.0
@@ -580,7 +863,91 @@ index 078be9f..027e488 100644
          checkLimitChange(hit.ms, false)
          limitOkAt = routeLimitAt; limitOkPos = p.pos
      }
-@@ -7404,8 +7570,9 @@ class NavEngine(private val ctx: Context, val prefs: Prefs, val map: MapBinding)
+@@ -5120,14 +5294,17 @@ class NavEngine(private val ctx: Context, val prefs: Prefs, val map: MapBinding)
+         } else if (p.speed > 3.0) {
+             tripOn = true; tripT0 = now; tripDistance = 0.0; tripMoveSec = 0; tripTop = p.speed; tripLast = p.pos
+             breakNext = 7200L; tripPts = arrayListOf(p.pos); tripGap = 25.0
++            tripStartPos = p.pos; tripFuel0 = fuelMeter.litres; tripRouted = false; tripDest = ""
++            if (isCar) try { carryOnTrip(p, now) } catch (e: Exception) { }
+         }
++        if (tripOn && route != null && !previewing) tripRouted = true
+         // ---- end of trip (stopped for two minutes) ----
+         if (p.speed > 4.0) { drove = true; stillSince = 0L }
+         else if (p.speed < 0.8 && drove) {
+             if (stillSince == 0L) stillSince = now
+             else if (now - stillSince > 120_000) {
+                 if (tripOn && tripDistance > 300) {
+-                    trips.add(Trip(tripT0, stillSince, tripDistance, tripMoveSec, tripTop, tripDest))
++                    recordTrip(stillSince, p.pos)
+                     // the road of this trip is kept for "Save as my route" in the Trip log (the last 8 trips)
+                     val road = ArrayList(tripPts).apply { tripLast?.let { add(it) } }; val startedAt = tripT0
+                     scope.launch(Dispatchers.IO) { try { TripRoutes.write(ctx, startedAt, road) } catch (e: Exception) { } }
+@@ -5145,6 +5322,64 @@ class NavEngine(private val ctx: Context, val prefs: Prefs, val map: MapBinding)
+         if (dest != null) tripDest = dest?.name.orEmpty()
+     }
+ 
++    /** A finished drive: kept in the Trip log and, from the car screen, sent to Home Assistant. */
++    private fun recordTrip(end: Long, at: LL) {
++        val from = tripStartPos?.let { savedName(it) }; val to = savedName(at)
++        val t = Trip(tripT0, end, tripDistance, tripMoveSec, tripTop, tripDest, isCar, from.orEmpty(), to.orEmpty(), tripCostNow(), tripRouted)
++        trips.add(t)
++        if (!isCar || !HaLink.connected(prefs)) return
++        HaLink.record(prefs, "horizon_nav_trip", CarLogData.tripEvent(t))
++        if (!prefs.b(PreferenceKeys.HA_TOWNS, false) || (from != null && to != null)) return
++        // (sent at once without them, as nothing may be running by the time they're found; then again, with the towns)
++        val start = tripStartPos
++        scope.launch(Dispatchers.IO) {
++            try {
++                val f = from ?: start?.let { TripShare.townAt(it) }.orEmpty(); val g = to ?: TripShare.townAt(at)
++                val named = Trip(t.start, t.end, t.dist, t.moving, t.maxSpeed, t.to, t.car, f, g, t.cost, t.routed)
++                withContext(Dispatchers.Main) { trips.add(named); HaLink.record(prefs, "horizon_nav_trip", CarLogData.tripEvent(named)) }
++            } catch (e: Exception) { }
++        }
++    }
++
++    /** "Home", "Work" or the name you gave a place at [p]; null anywhere else (an address never leaves the phone). */
++    private fun savedName(p: LL): String? {
++        fun at(q: Place?) = q != null && Geo.dist(q.pos, p) < 150.0
++        return if (at(places.slot("home"))) "Home" else if (at(places.slot("work"))) "Work"
++            else places.customs().firstOrNull { at(it.place) }?.label ?: places.favourites().firstOrNull { at(it) }?.name
++    }
++
++    /** This drive's fuel by estimate, from the figures and price in Settings; null without them. */
++    private fun tripCostNow(): Double? {
++        if (carMpg() != null || twoMpg() == null) return fuelCostOf(tripDistance)
++        val ppl = com.headunit.launcher.ui.pricePence(prefs.s("fuelppl", ""), false, prefs) ?: return null
++        return max(0.0, fuelMeter.litres - tripFuel0) * ppl / 100.0
++    }
++
++    /** The car screen is going, and nothing may be running later: the drive so far is saved, and kept in case it carries on. */
++    private fun saveOpenTrip() {
++        val at = tripLast ?: return
++        if (!tripOn || tripDistance <= 300) return
++        val end = if (stillSince > 0L) stillSince else System.currentTimeMillis()
++        prefs.put(PreferenceKeys.TRIP_OPEN, org.json.JSONObject().put("saved", System.currentTimeMillis()).put("s", tripT0).put("d", tripDistance).put("m", tripMoveSec)
++            .put("v", tripTop).put("t", tripDest).put("lat", at.lat).put("lon", at.lon).put("fl", max(0.0, fuelMeter.litres - tripFuel0)).put("r", tripRouted)
++            .put("slat", tripStartPos?.lat ?: at.lat).put("slon", tripStartPos?.lon ?: at.lon).toString())
++        recordTrip(end, at)
++        tripOn = false
++    }
++
++    /** Back within five minutes (a petrol station, a dropped cable): the same drive, not a second one. */
++    private fun carryOnTrip(p: Fix, now: Long) {
++        val s = prefs.s(PreferenceKeys.TRIP_OPEN, "")
++        if (s.isBlank()) return
++        prefs.put(PreferenceKeys.TRIP_OPEN, "")
++        val o = org.json.JSONObject(s)
++        val gap = Geo.dist(LL(o.getDouble("lat"), o.getDouble("lon")), p.pos)
++        if (!CarLogData.resumes(o.getLong("saved"), now) || gap > 10_000.0) return
++        tripT0 = o.getLong("s"); tripDistance = o.getDouble("d") + gap; tripMoveSec = o.getLong("m"); tripTop = max(tripTop, o.getDouble("v"))
++        tripDest = o.optString("t"); tripRouted = o.optBoolean("r"); tripFuel0 = fuelMeter.litres - o.optDouble("fl", 0.0)
++        tripStartPos = LL(o.getDouble("slat"), o.getDouble("slon"))
++    }
++
+     /** A phone rather than a head unit: it has a phone line and a phone-sized screen (and isn't drawing the car screen). */
+     fun onPhone(): Boolean = !isCar && try {
+         ctx.packageManager.hasSystemFeature(android.content.pm.PackageManager.FEATURE_TELEPHONY) && ctx.resources.configuration.smallestScreenWidthDp < 600
+@@ -7404,8 +7639,9 @@ class NavEngine(private val ctx: Context, val prefs: Prefs, val map: MapBinding)
          val min = ((sec - r.created) / 60L).toInt().coerceAtLeast(0)
          val ago = when { min < 1 -> L.t("just now"); min < 60 -> L.t("{0} min ago", min); else -> L.t("{0} h ago", min / 60) }
          val from = when (r.source) { "user" -> L.t("From Horizon · {0}", ago); "pusula" -> L.t("From Pusula Maps · {0}", ago); else -> ago }
@@ -592,7 +959,7 @@ index 078be9f..027e488 100644
              voteId = if (r.id in sharedVoted) "" else r.id, sub = from)
          speak(text, true)
      }
-@@ -8011,7 +8178,9 @@ class NavEngine(private val ctx: Context, val prefs: Prefs, val map: MapBinding)
+@@ -8011,7 +8247,9 @@ class NavEngine(private val ctx: Context, val prefs: Prefs, val map: MapBinding)
          val worksOn = prefs.b("roadworkswarn", true)
          // "Police warnings" off: the traffic service's "Police directing traffic" gives no line, pop-up or voice (desko1973, #569)
          val policeOn = prefs.b(PreferenceKeys.POLICE_WARN, true)
@@ -603,7 +970,7 @@ index 078be9f..027e488 100644
          val how = prefs.s(PreferenceKeys.HOLDUP_WARN, "normal"); val speed = fix?.speed ?: 0.0
          val show = HoldUps.shown(list, progress, max(HoldUps.firstAt("normal", imperial), speed * 60.0))
          incidentAhead = show?.let { h -> val left = if (h.inside(progress)) h.end - progress else null; IncidentAhead(h.label, max(0.0, h.start - progress), h.delaySec, left) }
-@@ -8824,7 +8993,7 @@ class NavEngine(private val ctx: Context, val prefs: Prefs, val map: MapBinding)
+@@ -8824,7 +9062,7 @@ class NavEngine(private val ctx: Context, val prefs: Prefs, val map: MapBinding)
                  val secsT = (System.currentTimeMillis() - navStartMs) / 1000.0
                  val dd = max(0.0, tripDist - navStartDist)
                  val sideA = try { arrivalSide(r, r.steps.lastOrNull()?.maneuver ?: "") } catch (e: Exception) { "" }
@@ -612,7 +979,7 @@ index 078be9f..027e488 100644
                  try { finishDriven(dest?.name ?: L.t("Destination")) } catch (e: Exception) { }
                  // how long it really took, for next time ([JourneyTimes]; offline routes, real drives only)
                  val tf = tripFrom; val td = dest?.pos
-@@ -8837,7 +9006,8 @@ class NavEngine(private val ctx: Context, val prefs: Prefs, val map: MapBinding)
+@@ -8837,7 +9075,8 @@ class NavEngine(private val ctx: Context, val prefs: Prefs, val map: MapBinding)
                  evPieceEnd()
                  navStartMs = 0L
                  arrivalMoment(a)
@@ -622,7 +989,7 @@ index 078be9f..027e488 100644
              }
              arriveFlash = true
              scope.launch { delay(7000); arriveFlash = false }
-@@ -11107,10 +11277,22 @@ object CarDiag {
+@@ -11107,10 +11346,22 @@ object CarDiag {
      @Volatile var gps = ""
  }
  
@@ -987,10 +1354,10 @@ index 0000000..e3e66a9
 +    }
 +}
 diff --git a/app/src/main/kotlin/com/headunit/launcher/Prefs.kt b/app/src/main/kotlin/com/headunit/launcher/Prefs.kt
-index 39b9265..2ff6a34 100644
+index 39b9265..603c456 100644
 --- a/app/src/main/kotlin/com/headunit/launcher/Prefs.kt
 +++ b/app/src/main/kotlin/com/headunit/launcher/Prefs.kt
-@@ -279,6 +279,29 @@ internal object PreferenceKeys {
+@@ -279,6 +279,36 @@ internal object PreferenceKeys {
      const val FORCESETUP = "forcesetup"
      const val FUELMPG = "fuelmpg"
      const val FUELPPL = "fuelppl"
@@ -1011,6 +1378,13 @@ index 39b9265..2ff6a34 100644
 +    /** Home Assistant: the private addresses it gave this app (one per line), and the ID this app is known by there. */
 +    const val HA_HOOKS = "ha_hooks"
 +    const val HA_DEVICE = "ha_device"
++    /** Records still to be sent there, and whether drives name the town for places you haven't saved. */
++    const val HA_OUTBOX = "ha_outbox"
++    const val HA_TOWNS = "ha_towns"
++    /** The fill-ups typed in, the one still waiting to be answered, and a drive the car screen went off in. */
++    const val FILL_LOG = "filllog"
++    const val FILL_PENDING = "fillpending"
++    const val TRIP_OPEN = "tripopen"
 +    /** National Highways: your key, and whether its temporary limits and closures are used. */
 +    const val NH_KEY = "nh_key"
 +    const val NH_ON = "nh_on"
@@ -1020,7 +1394,7 @@ index 39b9265..2ff6a34 100644
      /** The fuel (or charging) the trip has really cost so far, on the trip card, and its total when you arrive (ZarulOfficial #316). */
      const val LIVE_FUEL = "livefuel"
      const val FURNITURE3D = "furniture3d"
-@@ -660,7 +683,7 @@ class Prefs(ctx: Context) {
+@@ -660,7 +690,7 @@ class Prefs(ctx: Context) {
          /** Kept in the small, often-written file (see spOften). */
          val OFTEN_KEYS = setOf(PreferenceKeys.RESUME)
          /** The API keys: only in a backup when asked for (and an old Mapbox token, which an old backup can bring back). */
@@ -1040,6 +1414,57 @@ index 9cbc4a4..403e042 100644
 +    fun phoneDriving(): Boolean = synchronized(engines) { engines.any { !it.isCar && it.driving() } }
      fun carConnected(): Boolean = synchronized(engines) { engines.any { it.isCar } }
  }
+diff --git a/app/src/main/kotlin/com/headunit/launcher/Store.kt b/app/src/main/kotlin/com/headunit/launcher/Store.kt
+index 59f061c..b3fab80 100644
+--- a/app/src/main/kotlin/com/headunit/launcher/Store.kt
++++ b/app/src/main/kotlin/com/headunit/launcher/Store.kt
+@@ -214,7 +214,9 @@ class PlaceStore(private val prefs: Prefs) {
+ 
+ // ------------------------------------------------------------------ trips
+ 
+-class Trip(val start: Long, val end: Long, val dist: Double, val moving: Long, val maxSpeed: Double, val to: String)
++class Trip(val start: Long, val end: Long, val dist: Double, val moving: Long, val maxSpeed: Double, val to: String,
++    /** Driven with the car screen up (only these are sent to Home Assistant), the names used there, and the fuel by estimate. */
++    val car: Boolean = false, val from: String = "", val toLabel: String = "", val cost: Double? = null, val routed: Boolean = false)
+ 
+ class TripStore(private val prefs: Prefs) {
+     fun all(): List<Trip> {
+@@ -225,7 +227,8 @@ class TripStore(private val prefs: Prefs) {
+             (0 until a.length()).mapNotNull {
+                 try {
+                     val o = a.getJSONObject(it)
+-                    Trip(o.getLong("s"), o.getLong("e"), o.getDouble("d"), o.getLong("m"), o.getDouble("v"), o.optString("t"))
++                    Trip(o.getLong("s"), o.getLong("e"), o.getDouble("d"), o.getLong("m"), o.getDouble("v"), o.optString("t"), o.optBoolean("c"),
++                        o.optString("fr"), o.optString("tl"), if (o.has("fc")) o.optDouble("fc") else null, o.optBoolean("r"))
+                 } catch (e: Exception) { null }
+             }
+         } catch (e: Exception) { emptyList() }
+@@ -233,8 +236,10 @@ class TripStore(private val prefs: Prefs) {
+ 
+     fun add(t: Trip) {
+         val a = JSONArray()
+-        (listOf(t) + all()).take(300).forEach {
+-            a.put(JSONObject().put("s", it.start).put("e", it.end).put("d", it.dist).put("m", it.moving).put("v", it.maxSpeed).put("t", it.to))
++        // (a drive carried on after the car screen came back takes the place of its first half)
++        (listOf(t) + all().filterNot { it.start == t.start }).take(300).forEach {
++            a.put(JSONObject().put("s", it.start).put("e", it.end).put("d", it.dist).put("m", it.moving).put("v", it.maxSpeed).put("t", it.to)
++                .put("c", it.car).put("fr", it.from).put("tl", it.toLabel).put("r", it.routed).apply { it.cost?.let { c -> put("fc", c) } })
+         }
+         prefs.put(PreferenceKeys.TRIPS, a.toString())
+     }
+diff --git a/app/src/main/kotlin/com/headunit/launcher/TripShare.kt b/app/src/main/kotlin/com/headunit/launcher/TripShare.kt
+index fcb1671..ca72080 100644
+--- a/app/src/main/kotlin/com/headunit/launcher/TripShare.kt
++++ b/app/src/main/kotlin/com/headunit/launcher/TripShare.kt
+@@ -170,7 +170,7 @@ internal object TripShare {
+     }
+ 
+     /** The town [p] is in, from OpenStreetMap's place lookup (asked to about 100 m); "" when it isn't known. Background thread. */
+-    private fun townAt(p: LL): String = try {
++    fun townAt(p: LL): String = try {
+         Net.check()
+         val at = String.format(java.util.Locale.US, "lat=%.3f&lon=%.3f", p.lat, p.lon)
+         val c = URL("https://nominatim.openstreetmap.org/reverse?format=jsonv2&zoom=14&addressdetails=1&$at").openConnection() as HttpURLConnection
 diff --git a/app/src/main/kotlin/com/headunit/launcher/car/CarNav.kt b/app/src/main/kotlin/com/headunit/launcher/car/CarNav.kt
 index 778dae4..bb33859 100644
 --- a/app/src/main/kotlin/com/headunit/launcher/car/CarNav.kt
@@ -1704,10 +2129,10 @@ index b60b340..4c02341 100644
      val small = if (engine.isCar) 15.sp else 13.sp
      val ev = engine.prefs.s(PreferenceKeys.FUEL_TYPE, "E10") == "EV"
 diff --git a/app/src/main/kotlin/com/headunit/launcher/ui/SettingsIndex.kt b/app/src/main/kotlin/com/headunit/launcher/ui/SettingsIndex.kt
-index 3556ef0..dd1a95d 100644
+index 3556ef0..b8164df 100644
 --- a/app/src/main/kotlin/com/headunit/launcher/ui/SettingsIndex.kt
 +++ b/app/src/main/kotlin/com/headunit/launcher/ui/SettingsIndex.kt
-@@ -334,6 +334,12 @@ private val allSettingsIndex = listOf(
+@@ -334,6 +334,13 @@ private val allSettingsIndex = listOf(
      SettingRef("Efficiency (km per kWh)", "Your usual mixed driving in mild weather.", "Your electric car", 11),
      SettingRef("Fuel economy (miles per gallon)", "", "Fuel cost on the route options", 11),
      SettingRef("Fuel use (litres per 100 km)", "", "Fuel cost on the route options", 11),
@@ -1715,26 +2140,54 @@ index 3556ef0..dd1a95d 100644
 +    SettingRef("Town (miles per gallon)", "", "Town and motorway economy", 11),
 +    SettingRef("Motorway (miles per gallon)", "", "Town and motorway economy", 11),
 +    SettingRef("Set the price when I fill up", "The pump price of the station you stopped at", "Price from your last fill-up", 11),
++    SettingRef("Add a fill-up", "What you paid, litres and miles per gallon", "Fill-ups", 11),
 +    SettingRef("Use the car's own economy", "Miles per gallon from the car's fuel level and range", "Economy from your car", 11),
 +    SettingRef("Fuel tank size (litres)", "", "Economy from your car", 11),
      SettingRef("Live fuel cost", "What the trip has cost so far, and the total when you arrive", "Live fuel cost", 11),
      SettingRef("Forget what it learned", "", "What your car has learned", 11),
      SettingRef("Update automatically", "Offline map data and town names update by themselves, on Wi-Fi or mobile data", "Downloaded areas", 12),
-@@ -386,6 +392,9 @@ private val allSettingsIndex = listOf(
+@@ -386,6 +393,10 @@ private val allSettingsIndex = listOf(
      SettingRef("Map test screen", "", "Map test screen", 15),
      SettingRef("Search results", "", "Search", 16),
      SettingRef("Search as I type", "Shows results while you type.", "Search", 16),
 +    SettingRef("National Highways key", "Temporary speed limits and lane closures on England's motorways", "National Highways (England)", 16),
 +    SettingRef("Also use unconfirmed limits", "Temporary limits National Highways hasn't confirmed", "National Highways (England)", 16),
 +    SettingRef("Connect to Home Assistant", "Trip, arrival time and fuel as entities (Nabu Casa)", "Home Assistant", 16),
++    SettingRef("Include town names in trip records", "", "Home Assistant", 16),
      SettingRef("Met Office API key", "UK weather from the Met Office", "Weather", 16),
      SettingRef("API key", "Needed for online routes, accurate address search, live traffic and sharp satellite", "Map accounts", 16),
      SettingRef("Feedback or a problem", "Send a bug report or an idea, with the app version and your unit", "Feedback", 17),
 diff --git a/app/src/main/kotlin/com/headunit/launcher/ui/SettingsScreen.kt b/app/src/main/kotlin/com/headunit/launcher/ui/SettingsScreen.kt
-index 45282c8..806e883 100644
+index 45282c8..fd55a0e 100644
 --- a/app/src/main/kotlin/com/headunit/launcher/ui/SettingsScreen.kt
 +++ b/app/src/main/kotlin/com/headunit/launcher/ui/SettingsScreen.kt
-@@ -1516,6 +1516,29 @@ private fun FuelSection(prefs: Prefs, engine: NavEngine) {
+@@ -1439,6 +1439,25 @@ private fun carDataAllowed(ctx: android.content.Context) = CAR_PERMS.all { ctx.c
+ 
+ // ------------------------------------------------------------------ Fuel & charging
+ 
++/** The fill-ups typed in, and a way to add one (also where an unanswered one waits). */
++@Composable
++private fun FillUpsGroup(prefs: Prefs) {
++    val ctx = androidx.compose.ui.platform.LocalContext.current
++    val fills = com.headunit.launcher.CarLog.fills(prefs)
++    val waiting = com.headunit.launcher.CarLog.pending(prefs)
++    SGroup(L.own("Fill-ups"), footer = L.own("Miles per gallon is worked out from one full tank to the next, so it first shows after your second full tank with a mileage.")) {
++        SItem(L.own("Add a fill-up"), if (waiting == null) null else L.own("Waiting for what you paid at {0}", waiting.station)) {
++            SButton(L.own("Add"), primary = true) { ctx.startActivity(android.content.Intent(ctx, com.headunit.launcher.FillActivity::class.java).addFlags(android.content.Intent.FLAG_ACTIVITY_NEW_TASK)) }
++        }
++        com.headunit.launcher.CarLogData.mpg(fills)?.let { SNote(L.own("Last full tank to full tank: {0} mpg", it)) }
++        val day = java.text.SimpleDateFormat("d MMM", java.util.Locale.UK)
++        fills.takeLast(5).reversed().forEach { f ->
++            SItem(day.format(java.util.Date(f.id)) + if (f.station.isBlank()) "" else " · ${f.station}",
++                String.format(java.util.Locale.UK, "£%.2f · %.1f L · %.1fp", f.total, f.litres, f.pence))
++        }
++    }
++}
++
+ @Composable
+ private fun FuelSection(prefs: Prefs, engine: NavEngine) {
+     // (kept in the same units inside whichever are shown, miles per kWh and UK miles per gallon, so saved figures don't change)
+@@ -1516,6 +1535,30 @@ private fun FuelSection(prefs: Prefs, engine: NavEngine) {
          // (each is no use without the other)
          OnBasics { SFieldItem(if (!small) L.t("Fuel price per litre ({0})", sym) else if (mi) L.t("Fuel price (pence per litre)") else L.t("Fuel price (cents per litre)"), prefs.s(PreferenceKeys.FUELPPL, ""), placeholder = if (small) L.t("e.g. 139.9") else "", number = true) { s -> prefs.put(PreferenceKeys.FUELPPL, s.filter { it.isDigit() || it == '.' || it == ',' }.take(6)) } }
      }
@@ -1752,6 +2205,7 @@ index 45282c8..806e883 100644
 +            val stop = prefs.s(PreferenceKeys.FUEL_STOP_NOTE, "")
 +            if (stop.isNotBlank()) SNote(L.own("Last stop near a petrol station: {0}", stop))
 +        } }
++        OnBasics { FillUpsGroup(prefs) }
 +        OnMore(L.own("Economy from your car"), n = 2) { SGroup(L.own("Economy from your car")) {
 +            SToggle(prefs, L.own("Use the car's own economy"), PreferenceKeys.CAR_MPG_ON, true, L.own("Worked out from the car's fuel level and range, if it shares them with Android Auto. It's used instead of the figure you typed"))
 +            SFieldItem(L.own("Fuel tank size (litres)"), prefs.s(PreferenceKeys.TANK_LITRES, ""), placeholder = L.own("e.g. 54"), number = true) { s -> prefs.put(PreferenceKeys.TANK_LITRES, num(s).take(5)); prefs.put(PreferenceKeys.CAR_MPG, "") }
@@ -1764,7 +2218,7 @@ index 45282c8..806e883 100644
      OnMore(L.t("What your car has learned"), n = 0) { EvLearnedGroup(prefs, engine) }
      // (ZarulOfficial #316)
      SGroup(L.t("Live fuel cost")) {
-@@ -1933,6 +1956,8 @@ private fun KeysSection(prefs: Prefs, engine: NavEngine) {
+@@ -1933,6 +1976,8 @@ private fun KeysSection(prefs: Prefs, engine: NavEngine) {
              if (st.isNotBlank()) SNote(st)
          }
      }
@@ -1773,7 +2227,7 @@ index 45282c8..806e883 100644
      // Horizon Maps on Play: the keys are the app's own (Plus) or not needed (the free OpenStreetMap version), so there's nothing to paste
      if (com.headunit.launcher.Plus.offered) {
          SGroup(L.t("Map accounts")) {
-@@ -1948,6 +1973,66 @@ private fun KeysSection(prefs: Prefs, engine: NavEngine) {
+@@ -1948,6 +1993,67 @@ private fun KeysSection(prefs: Prefs, engine: NavEngine) {
      }
  }
  
@@ -1817,6 +2271,7 @@ index 45282c8..806e883 100644
 +            SItem(L.own("Connected"), com.headunit.launcher.HaLink.status.ifBlank { L.own("Look for the device Horizon Nav, under Mobile App") }) {
 +                SButton(L.own("Disconnect"), danger = true) { com.headunit.launcher.HaLink.disconnect(prefs) }
 +            }
++            SToggle(prefs, L.own("Include town names in trip records"), PreferenceKeys.HA_TOWNS, false, L.own("For places you haven't saved, a finished drive names the town instead of Somewhere else. The town is looked up with OpenStreetMap"))
 +        } else {
 +            SFieldItem(L.own("Home Assistant address"), url, L.own("Your Nabu Casa address"), placeholder = "https://….ui.nabu.casa") { url = it }
 +            SFieldItem(L.own("Long-lived access token"), token, L.own("In Home Assistant: your profile, Security, Create token. It's used once to connect and isn't kept, so you can delete it there afterwards"), placeholder = L.own("Paste the token"), password = true) { token = it }
@@ -1864,6 +2319,84 @@ index 0000000..0b55c5f
 +<vector xmlns:android="http://schemas.android.com/apk/res/android" android:width="24dp" android:height="24dp" android:viewportWidth="24" android:viewportHeight="24">
 +    <path android:fillColor="#FFFFFFFF" android:pathData="M7,18c-1.1,0 -1.99,0.9 -1.99,2S5.9,22 7,22s2,-0.9 2,-2 -0.9,-2 -2,-2zM1,2v2h2l3.6,7.59 -1.35,2.45c-0.16,0.28 -0.25,0.61 -0.25,0.96 0,1.1 0.9,2 2,2h12v-2H7.42c-0.14,0 -0.25,-0.11 -0.25,-0.25l0.03,-0.12 0.9,-1.63h7.45c0.75,0 1.41,-0.41 1.75,-1.03l3.58,-6.49c0.08,-0.14 0.12,-0.31 0.12,-0.48 0,-0.55 -0.45,-1 -1,-1H5.21l-0.94,-2H1zM17,18c-1.1,0 -1.99,0.9 -1.99,2s0.89,2 1.99,2 2,-0.9 2,-2 -0.9,-2 -2,-2z" />
 +</vector>
+diff --git a/app/src/test/kotlin/com/headunit/launcher/CarLogTest.kt b/app/src/test/kotlin/com/headunit/launcher/CarLogTest.kt
+new file mode 100644
+index 0000000..d22447b
+--- /dev/null
++++ b/app/src/test/kotlin/com/headunit/launcher/CarLogTest.kt
+@@ -0,0 +1,72 @@
++package com.headunit.launcher
++
++import org.json.JSONObject
++import org.junit.Assert.assertEquals
++import org.junit.Assert.assertFalse
++import org.junit.Assert.assertNull
++import org.junit.Assert.assertTrue
++import org.junit.Test
++
++class CarLogTest {
++    private fun fill(id: Long, total: Double, full: Boolean = true, odo: Int = 0) = Fill(id, "Station", 140.0, total, full, odo, odo > 0)
++    private fun drive(start: Long, metres: Double, car: Boolean = true) = Trip(start, start + 1, metres, 1, 1.0, "", car)
++
++    @Test fun litresFollowFromWhatWasPaid() {
++        assertEquals(40.0, fill(1, 56.0).litres, 0.001)
++        assertEquals(54.32, CarLogData.number(" 54,32 ")!!, 0.001)
++        assertNull(CarLogData.number("0"))
++        assertNull(CarLogData.number("abc"))
++    }
++
++    @Test fun mpgGoesFromOneFullTankToTheNext() {
++        // 500 miles on 45.4609 litres (10 gallons), put in over a part fill and a full one
++        val litres = 45.4609
++        val fills = listOf(fill(1, 50.0, odo = 1000), Fill(2, "", 140.0, 14.0, false), Fill(3, "", 140.0, (litres - 10.0) * 1.4, true, 1500))
++        assertEquals(50.0, CarLogData.mpg(fills)!!, 0.05)
++    }
++
++    @Test fun noMpgWithoutTwoFullTanksOrWithNonsense() {
++        assertNull(CarLogData.mpg(listOf(fill(1, 50.0, odo = 1000))))
++        assertNull(CarLogData.mpg(listOf(fill(1, 50.0, odo = 1000), fill(2, 50.0, full = false, odo = 1400))))
++        assertNull(CarLogData.mpg(listOf(fill(1, 50.0, odo = 1000), fill(2, 5.0, odo = 9000))))
++    }
++
++    @Test fun mileageIsSuggestedFromTheDrivesSince() {
++        val trips = listOf(drive(50, 1609344.0), drive(200, 160934.4), drive(300, 160934.4, car = false))
++        assertEquals(1100, CarLogData.estimateOdo(listOf(fill(100, 50.0, odo = 1000)), trips, 1000))
++        assertNull(CarLogData.estimateOdo(listOf(fill(100, 50.0)), trips, 1000))
++    }
++
++    @Test fun aLaterVersionTakesThePlaceOfOneStillWaiting() {
++        var box = CarLogData.queued("", "t", JSONObject().put("id", "a").put("v", 1))
++        box = CarLogData.queued(box, "t", JSONObject().put("id", "b"))
++        val first = CarLogData.entries(box).first()
++        box = CarLogData.queued(box, "t", JSONObject().put("id", "a").put("v", 2))
++        assertEquals(2, CarLogData.entries(box).size)
++        // (the old one having been sent doesn't take the new one with it)
++        assertEquals(2, CarLogData.entries(CarLogData.sent(box, first)).size)
++        assertEquals(1, CarLogData.entries(CarLogData.sent(box, CarLogData.entries(box).first())).size)
++    }
++
++    @Test fun whatHomeAssistantIsToldOfADrive() {
++        val e = CarLogData.tripEvent(Trip(0, 600_000, 16093.44, 540, 20.0, "12 Some Street", true, "Home", "", 2.456, true))
++        assertEquals("trip-0", e.getString("id"))
++        assertEquals(10.0, e.getDouble("miles"), 0.001)
++        assertEquals(2.46, e.getDouble("estimated_fuel_cost"), 0.001)
++        assertEquals("Somewhere else", e.getString("to"))
++        assertFalse(e.toString().contains("Some Street"))
++    }
++
++    @Test fun aWaitingFillAndTheListSurviveBeingSaved() {
++        val p = CarLogData.Pending(5, "Tesco", 134.9)
++        assertEquals(p, CarLogData.Pending.read(p.write()))
++        assertNull(CarLogData.Pending.read(""))
++        val fills = listOf(fill(1, 50.0, odo = 1000), fill(2, 20.0, full = false))
++        assertEquals(fills, CarLogData.read(CarLogData.write(fills)))
++    }
++
++    @Test fun aDriveCarriesOnOnlyIfBackSoon() {
++        assertTrue(CarLogData.resumes(1000, 1000 + 4 * 60_000))
++        assertFalse(CarLogData.resumes(1000, 1000 + 6 * 60_000))
++    }
++}
 diff --git a/app/src/test/kotlin/com/headunit/launcher/FuelUseTest.kt b/app/src/test/kotlin/com/headunit/launcher/FuelUseTest.kt
 new file mode 100644
 index 0000000..359718f
