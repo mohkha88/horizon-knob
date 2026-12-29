@@ -32,10 +32,10 @@ index 3cf1f41..8f821af 100644
              android:exported="false"
 diff --git a/app/src/main/kotlin/com/headunit/launcher/CarLog.kt b/app/src/main/kotlin/com/headunit/launcher/CarLog.kt
 new file mode 100644
-index 0000000..43c5fc3
+index 0000000..ed06faf
 --- /dev/null
 +++ b/app/src/main/kotlin/com/headunit/launcher/CarLog.kt
-@@ -0,0 +1,115 @@
+@@ -0,0 +1,116 @@
 +package com.headunit.launcher
 +
 +import org.json.JSONArray
@@ -145,7 +145,8 @@ index 0000000..43c5fc3
 +    fun save(prefs: Prefs, f: Fill): Double? {
 +        val all = (fills(prefs).filterNot { it.id == f.id } + f).sortedBy { it.id }.takeLast(100)
 +        prefs.put(PreferenceKeys.FILL_LOG, CarLogData.write(all))
-+        prefs.put(PreferenceKeys.FILL_PENDING, "")
++        // (correcting an earlier one leaves a newer one still waiting)
++        if (pending(prefs)?.id == f.id) prefs.put(PreferenceKeys.FILL_PENDING, "")
 +        val mpg = if (f.full && f.odo > 0) CarLogData.mpg(all) else null
 +        HaLink.record(prefs, "horizon_nav_fill_up", CarLogData.fillEvent(f, mpg))
 +        return mpg
@@ -153,10 +154,10 @@ index 0000000..43c5fc3
 +}
 diff --git a/app/src/main/kotlin/com/headunit/launcher/FillActivity.kt b/app/src/main/kotlin/com/headunit/launcher/FillActivity.kt
 new file mode 100644
-index 0000000..8e093a2
+index 0000000..45a4a84
 --- /dev/null
 +++ b/app/src/main/kotlin/com/headunit/launcher/FillActivity.kt
-@@ -0,0 +1,97 @@
+@@ -0,0 +1,103 @@
 +package com.headunit.launcher
 +
 +import android.app.Activity
@@ -203,14 +204,19 @@ index 0000000..8e093a2
 +
 +/** The fill-up form, on the phone: what was paid, with the rest filled in. */
 +class FillActivity : Activity() {
++    companion object { const val EXTRA_EDIT = "edit" }
++
 +    override fun onCreate(saved: Bundle?) {
 +        super.onCreate(saved)
 +        val prefs = Prefs(applicationContext)
-+        val pending = CarLog.pending(prefs)
-+        val id = pending?.id ?: System.currentTimeMillis()
++        // a saved fill-up opened again, to add or correct what was typed
++        val old = intent.getLongExtra(EXTRA_EDIT, 0L).let { e -> CarLog.fills(prefs).firstOrNull { it.id == e } }
++        val pending = if (old == null) CarLog.pending(prefs) else null
++        val id = old?.id ?: pending?.id ?: System.currentTimeMillis()
 +        val trips = TripStore(prefs).all()
-+        val suggested = CarLogData.estimateOdo(CarLog.fills(prefs), trips, System.currentTimeMillis())?.toString().orEmpty()
-+        val price = pending?.pence?.takeIf { it > 0 }?.let { String.format(java.util.Locale.US, "%.1f", it) } ?: prefs.s(PreferenceKeys.FUELPPL, "")
++        // (for an earlier fill-up, only the drives up to then count)
++        val suggested = if (old != null && old.odo > 0) old.odo.toString() else CarLogData.estimateOdo(CarLog.fills(prefs), trips, id + 1)?.toString().orEmpty()
++        val price = (old?.pence ?: pending?.pence)?.takeIf { it > 0 }?.let { String.format(java.util.Locale.US, "%.1f", it) } ?: prefs.s(PreferenceKeys.FUELPPL, "")
 +
 +        val pad = (20 * resources.displayMetrics.density).toInt()
 +        val box = LinearLayout(this).apply { orientation = LinearLayout.VERTICAL; setPadding(pad, pad, pad, pad) }
@@ -218,13 +224,13 @@ index 0000000..8e093a2
 +        fun field(value: String, type: Int) = EditText(this).apply { inputType = type; setSingleLine(); setText(value) }.also { box.addView(it) }
 +        val decimal = InputType.TYPE_CLASS_NUMBER or InputType.TYPE_NUMBER_FLAG_DECIMAL
 +        label(L.own("Total paid (£)"))
-+        val total = field("", decimal)
++        val total = field(old?.let { String.format(java.util.Locale.US, "%.2f", it.total) }.orEmpty(), decimal)
 +        label(L.own("Price per litre (pence)"))
 +        val pence = field(price, decimal)
-+        label(L.own("Dashboard mileage (optional)"))
++        label(L.own("Total miles on the dashboard (needed for mpg)"))
 +        val odo = field(suggested, InputType.TYPE_CLASS_NUMBER)
-+        if (suggested.isNotBlank()) label(L.own("Worked out from your recorded drives: type over it with the dashboard figure if you can"))
-+        val full = CheckBox(this).apply { text = L.own("Filled to the top"); isChecked = true }
++        if (suggested.isNotBlank() && old?.odoTyped != true) label(L.own("Worked out from your recorded drives: type over it with the dashboard figure if you can"))
++        val full = CheckBox(this).apply { text = L.own("Filled to the top"); isChecked = old?.full ?: true }
 +        box.addView(full)
 +
 +        box.addView(Button(this).apply {
@@ -235,7 +241,7 @@ index 0000000..8e093a2
 +                if (t == null) { total.error = L.own("Enter what you paid"); return@setOnClickListener }
 +                if (p == null) { pence.error = L.own("Enter the price"); return@setOnClickListener }
 +                val miles = odo.text.toString().trim()
-+                val f = Fill(id, pending?.station.orEmpty(), p, t, full.isChecked, miles.toIntOrNull() ?: 0, miles.isNotBlank() && miles != suggested)
++                val f = Fill(id, old?.station ?: pending?.station.orEmpty(), p, t, full.isChecked, miles.toIntOrNull() ?: 0, miles.isNotBlank() && (miles != suggested || old?.odoTyped == true))
 +                val mpg = CarLog.save(prefs, f)
 +                FillPrompt.done(this@FillActivity)
 +                val said = L.own("Saved: {0} litres", String.format(java.util.Locale.US, "%.1f", f.litres)) +
@@ -248,7 +254,8 @@ index 0000000..8e093a2
 +            text = L.own("I didn't fill up")
 +            setOnClickListener { prefs.put(PreferenceKeys.FILL_PENDING, ""); FillPrompt.done(this@FillActivity); finish() }
 +        })
-+        title = if (pending?.station.isNullOrBlank()) L.own("Fill-up") else L.own("Fill-up at {0}", pending!!.station)
++        val station = old?.station ?: pending?.station
++        title = if (station.isNullOrBlank()) L.own("Fill-up") else L.own("Fill-up at {0}", station)
 +        setContentView(ScrollView(this).apply { addView(box) })
 +        window.setSoftInputMode(WindowManager.LayoutParams.SOFT_INPUT_STATE_VISIBLE or WindowManager.LayoutParams.SOFT_INPUT_ADJUST_RESIZE)
 +        total.requestFocus()
@@ -611,7 +618,7 @@ index b083ae1..b624204 100644
       * A spoken command in Dutch, German, French or Spanish, with its key words turned into the English ones the voice commands
       * look for ("naar huis" becomes "go home", "nächste Tankstelle" becomes "find fuel"). English is returned as it is.
 diff --git a/app/src/main/kotlin/com/headunit/launcher/NavEngine.kt b/app/src/main/kotlin/com/headunit/launcher/NavEngine.kt
-index 078be9f..5cd452e 100644
+index 078be9f..08180c1 100644
 --- a/app/src/main/kotlin/com/headunit/launcher/NavEngine.kt
 +++ b/app/src/main/kotlin/com/headunit/launcher/NavEngine.kt
 @@ -619,6 +619,9 @@ class NavEngine(private val ctx: Context, val prefs: Prefs, val map: MapBinding)
@@ -665,7 +672,7 @@ index 078be9f..5cd452e 100644
          if (speed > tripMax) tripMax = speed
          try { evLearnTick(l, cur, speed, now) } catch (e: Exception) { }
          val firstFix = fix == null
-@@ -1957,12 +1975,168 @@ class NavEngine(private val ctx: Context, val prefs: Prefs, val map: MapBinding)
+@@ -1957,12 +1975,169 @@ class NavEngine(private val ctx: Context, val prefs: Prefs, val map: MapBinding)
      /** Switched on, and the economy and price set (Settings › Fuel), so there's something to work it out from. */
      fun liveFuelOn(): Boolean = prefs.b(PreferenceKeys.LIVE_FUEL, false) && fuelCostOf(1000.0) != null
      /** The fuel (or charging) for [metres] of driving, from the economy and pump price in Settings, or null if they're not set. */
@@ -793,11 +800,12 @@ index 078be9f..5cd452e 100644
 +        val p = withContext(Dispatchers.IO) { FuelFinder.priceOf(ctx, here.id, prefs.s(PreferenceKeys.FUEL_TYPE, "E10")) }
 +        // what was paid is asked for on the phone, to answer once parked (with no price there, it can be typed)
 +        FillPrompt.ask(ctx, prefs, CarLogData.Pending(System.currentTimeMillis(), here.name.ifBlank { here.brand }, p?.pence ?: 0.0))
-+        if (p == null) return
++        val remind = L.own("Enter the amount on your phone once parked")
++        if (p == null) { toast(remind, 7000); return }
 +        val pence = String.format(java.util.Locale.US, "%.1f", p.pence)
 +        prefs.put(PreferenceKeys.FUELPPL, pence)
 +        prefs.put(PreferenceKeys.FUEL_LAST_FILL, here.name.ifBlank { here.brand } + ", " + java.text.SimpleDateFormat("d MMM", java.util.Locale.UK).format(java.util.Date()))
-+        toast(L.own("Fuel price set to {0}p ({1})", pence, here.name.ifBlank { here.brand }), 7000)
++        toast(L.own("Fuel price set to {0}p ({1})", pence, here.name.ifBlank { here.brand }) + ". " + remind, 9000)
 +    }
 +
 +    private fun haTrip(): HaTrip {
@@ -836,7 +844,7 @@ index 078be9f..5cd452e 100644
      /** How far you've really driven since this route started (by GPS, not the route's length). */
      val drivenThisRoute: Double get() = if (navStartMs > 0) max(0.0, tripDist - navStartDist) else 0.0
  
-@@ -4184,7 +4358,7 @@ class NavEngine(private val ctx: Context, val prefs: Prefs, val map: MapBinding)
+@@ -4184,7 +4359,7 @@ class NavEngine(private val ctx: Context, val prefs: Prefs, val map: MapBinding)
          // the other screen (phone or car) follows onto the same trip
          if (!trying) dest?.let { d -> try { RouteSync.started(this, d, via) } catch (e: Exception) { } }
          said.clear(); lastIdx = 0; initialRouteSnapPending = true; zoomOffset = 0.0
@@ -845,7 +853,7 @@ index 078be9f..5cd452e 100644
          try { startDriven() } catch (e: Exception) { }
          lastFasterCheck = System.currentTimeMillis(); faster = null; lastTrafficAt = 0L
          if (!trying) dest?.let { d -> prefs.put(PreferenceKeys.RESUME, org.json.JSONObject().put("n", d.name).put("s", d.sub).put("la", d.pos.lat).put("lo", d.pos.lon).put("t", System.currentTimeMillis()).toString()) }
-@@ -4722,7 +4896,7 @@ class NavEngine(private val ctx: Context, val prefs: Prefs, val map: MapBinding)
+@@ -4722,7 +4897,7 @@ class NavEngine(private val ctx: Context, val prefs: Prefs, val map: MapBinding)
      /** While navigating a TomTom route: the posted limit for exactly where you are on it, updated with every GPS fix. */
      private fun applyRouteLimit(r: Route, prog: Double, p: Fix) {
          if (!limitsOn()) return
@@ -854,7 +862,7 @@ index 078be9f..5cd452e 100644
          // a few metres ahead, to make up for the GPS being about a second behind. On the car screen more: the car's position comes
          // every second or two and the picture is a moment late reaching the screen, so the new limit showed well after the sign (timblr1989, #494)
          val lead = if (isCar) 1.5 + min(carGapMs / 2000.0, 1.5) - 0.4 else 0.4
-@@ -4784,7 +4958,7 @@ class NavEngine(private val ctx: Context, val prefs: Prefs, val map: MapBinding)
+@@ -4784,7 +4959,7 @@ class NavEngine(private val ctx: Context, val prefs: Prefs, val map: MapBinding)
          showNextLimit(r, at, nx, secs, osm)
          routeLimitAt = System.currentTimeMillis(); routeLimitShown = true
          pendHits = 0; pendLimit = -2.0
@@ -863,7 +871,7 @@ index 078be9f..5cd452e 100644
          checkLimitChange(hit.ms, false)
          limitOkAt = routeLimitAt; limitOkPos = p.pos
      }
-@@ -5120,14 +5294,17 @@ class NavEngine(private val ctx: Context, val prefs: Prefs, val map: MapBinding)
+@@ -5120,14 +5295,17 @@ class NavEngine(private val ctx: Context, val prefs: Prefs, val map: MapBinding)
          } else if (p.speed > 3.0) {
              tripOn = true; tripT0 = now; tripDistance = 0.0; tripMoveSec = 0; tripTop = p.speed; tripLast = p.pos
              breakNext = 7200L; tripPts = arrayListOf(p.pos); tripGap = 25.0
@@ -882,7 +890,7 @@ index 078be9f..5cd452e 100644
                      // the road of this trip is kept for "Save as my route" in the Trip log (the last 8 trips)
                      val road = ArrayList(tripPts).apply { tripLast?.let { add(it) } }; val startedAt = tripT0
                      scope.launch(Dispatchers.IO) { try { TripRoutes.write(ctx, startedAt, road) } catch (e: Exception) { } }
-@@ -5145,6 +5322,64 @@ class NavEngine(private val ctx: Context, val prefs: Prefs, val map: MapBinding)
+@@ -5145,6 +5323,64 @@ class NavEngine(private val ctx: Context, val prefs: Prefs, val map: MapBinding)
          if (dest != null) tripDest = dest?.name.orEmpty()
      }
  
@@ -947,7 +955,7 @@ index 078be9f..5cd452e 100644
      /** A phone rather than a head unit: it has a phone line and a phone-sized screen (and isn't drawing the car screen). */
      fun onPhone(): Boolean = !isCar && try {
          ctx.packageManager.hasSystemFeature(android.content.pm.PackageManager.FEATURE_TELEPHONY) && ctx.resources.configuration.smallestScreenWidthDp < 600
-@@ -7404,8 +7639,9 @@ class NavEngine(private val ctx: Context, val prefs: Prefs, val map: MapBinding)
+@@ -7404,8 +7640,9 @@ class NavEngine(private val ctx: Context, val prefs: Prefs, val map: MapBinding)
          val min = ((sec - r.created) / 60L).toInt().coerceAtLeast(0)
          val ago = when { min < 1 -> L.t("just now"); min < 60 -> L.t("{0} min ago", min); else -> L.t("{0} h ago", min / 60) }
          val from = when (r.source) { "user" -> L.t("From Horizon · {0}", ago); "pusula" -> L.t("From Pusula Maps · {0}", ago); else -> ago }
@@ -959,7 +967,7 @@ index 078be9f..5cd452e 100644
              voteId = if (r.id in sharedVoted) "" else r.id, sub = from)
          speak(text, true)
      }
-@@ -8011,7 +8247,9 @@ class NavEngine(private val ctx: Context, val prefs: Prefs, val map: MapBinding)
+@@ -8011,7 +8248,9 @@ class NavEngine(private val ctx: Context, val prefs: Prefs, val map: MapBinding)
          val worksOn = prefs.b("roadworkswarn", true)
          // "Police warnings" off: the traffic service's "Police directing traffic" gives no line, pop-up or voice (desko1973, #569)
          val policeOn = prefs.b(PreferenceKeys.POLICE_WARN, true)
@@ -970,7 +978,7 @@ index 078be9f..5cd452e 100644
          val how = prefs.s(PreferenceKeys.HOLDUP_WARN, "normal"); val speed = fix?.speed ?: 0.0
          val show = HoldUps.shown(list, progress, max(HoldUps.firstAt("normal", imperial), speed * 60.0))
          incidentAhead = show?.let { h -> val left = if (h.inside(progress)) h.end - progress else null; IncidentAhead(h.label, max(0.0, h.start - progress), h.delaySec, left) }
-@@ -8824,7 +9062,7 @@ class NavEngine(private val ctx: Context, val prefs: Prefs, val map: MapBinding)
+@@ -8824,7 +9063,7 @@ class NavEngine(private val ctx: Context, val prefs: Prefs, val map: MapBinding)
                  val secsT = (System.currentTimeMillis() - navStartMs) / 1000.0
                  val dd = max(0.0, tripDist - navStartDist)
                  val sideA = try { arrivalSide(r, r.steps.lastOrNull()?.maneuver ?: "") } catch (e: Exception) { "" }
@@ -979,7 +987,7 @@ index 078be9f..5cd452e 100644
                  try { finishDriven(dest?.name ?: L.t("Destination")) } catch (e: Exception) { }
                  // how long it really took, for next time ([JourneyTimes]; offline routes, real drives only)
                  val tf = tripFrom; val td = dest?.pos
-@@ -8837,7 +9075,8 @@ class NavEngine(private val ctx: Context, val prefs: Prefs, val map: MapBinding)
+@@ -8837,7 +9076,8 @@ class NavEngine(private val ctx: Context, val prefs: Prefs, val map: MapBinding)
                  evPieceEnd()
                  navStartMs = 0L
                  arrivalMoment(a)
@@ -989,7 +997,7 @@ index 078be9f..5cd452e 100644
              }
              arriveFlash = true
              scope.launch { delay(7000); arriveFlash = false }
-@@ -11107,10 +11346,22 @@ object CarDiag {
+@@ -11107,10 +11347,22 @@ object CarDiag {
      @Volatile var gps = ""
  }
  
@@ -2158,10 +2166,10 @@ index 3556ef0..b8164df 100644
      SettingRef("API key", "Needed for online routes, accurate address search, live traffic and sharp satellite", "Map accounts", 16),
      SettingRef("Feedback or a problem", "Send a bug report or an idea, with the app version and your unit", "Feedback", 17),
 diff --git a/app/src/main/kotlin/com/headunit/launcher/ui/SettingsScreen.kt b/app/src/main/kotlin/com/headunit/launcher/ui/SettingsScreen.kt
-index 45282c8..fd55a0e 100644
+index 45282c8..b869c68 100644
 --- a/app/src/main/kotlin/com/headunit/launcher/ui/SettingsScreen.kt
 +++ b/app/src/main/kotlin/com/headunit/launcher/ui/SettingsScreen.kt
-@@ -1439,6 +1439,25 @@ private fun carDataAllowed(ctx: android.content.Context) = CAR_PERMS.all { ctx.c
+@@ -1439,6 +1439,28 @@ private fun carDataAllowed(ctx: android.content.Context) = CAR_PERMS.all { ctx.c
  
  // ------------------------------------------------------------------ Fuel & charging
  
@@ -2179,7 +2187,10 @@ index 45282c8..fd55a0e 100644
 +        val day = java.text.SimpleDateFormat("d MMM", java.util.Locale.UK)
 +        fills.takeLast(5).reversed().forEach { f ->
 +            SItem(day.format(java.util.Date(f.id)) + if (f.station.isBlank()) "" else " · ${f.station}",
-+                String.format(java.util.Locale.UK, "£%.2f · %.1f L · %.1fp", f.total, f.litres, f.pence))
++                String.format(java.util.Locale.UK, "£%.2f · %.1f L · %.1fp", f.total, f.litres, f.pence) + if (f.odo > 0) " · " + L.own("{0} miles", f.odo) else " · " + L.own("no mileage")) {
++                SButton(L.own("Edit")) { ctx.startActivity(android.content.Intent(ctx, com.headunit.launcher.FillActivity::class.java)
++                    .putExtra(com.headunit.launcher.FillActivity.EXTRA_EDIT, f.id).addFlags(android.content.Intent.FLAG_ACTIVITY_NEW_TASK)) }
++            }
 +        }
 +    }
 +}
@@ -2187,7 +2198,7 @@ index 45282c8..fd55a0e 100644
  @Composable
  private fun FuelSection(prefs: Prefs, engine: NavEngine) {
      // (kept in the same units inside whichever are shown, miles per kWh and UK miles per gallon, so saved figures don't change)
-@@ -1516,6 +1535,30 @@ private fun FuelSection(prefs: Prefs, engine: NavEngine) {
+@@ -1516,6 +1538,30 @@ private fun FuelSection(prefs: Prefs, engine: NavEngine) {
          // (each is no use without the other)
          OnBasics { SFieldItem(if (!small) L.t("Fuel price per litre ({0})", sym) else if (mi) L.t("Fuel price (pence per litre)") else L.t("Fuel price (cents per litre)"), prefs.s(PreferenceKeys.FUELPPL, ""), placeholder = if (small) L.t("e.g. 139.9") else "", number = true) { s -> prefs.put(PreferenceKeys.FUELPPL, s.filter { it.isDigit() || it == '.' || it == ',' }.take(6)) } }
      }
@@ -2218,7 +2229,7 @@ index 45282c8..fd55a0e 100644
      OnMore(L.t("What your car has learned"), n = 0) { EvLearnedGroup(prefs, engine) }
      // (ZarulOfficial #316)
      SGroup(L.t("Live fuel cost")) {
-@@ -1933,6 +1976,8 @@ private fun KeysSection(prefs: Prefs, engine: NavEngine) {
+@@ -1933,6 +1979,8 @@ private fun KeysSection(prefs: Prefs, engine: NavEngine) {
              if (st.isNotBlank()) SNote(st)
          }
      }
@@ -2227,7 +2238,7 @@ index 45282c8..fd55a0e 100644
      // Horizon Maps on Play: the keys are the app's own (Plus) or not needed (the free OpenStreetMap version), so there's nothing to paste
      if (com.headunit.launcher.Plus.offered) {
          SGroup(L.t("Map accounts")) {
-@@ -1948,6 +1993,67 @@ private fun KeysSection(prefs: Prefs, engine: NavEngine) {
+@@ -1948,6 +1996,67 @@ private fun KeysSection(prefs: Prefs, engine: NavEngine) {
      }
  }
  
