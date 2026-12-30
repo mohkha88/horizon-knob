@@ -2399,7 +2399,7 @@ index efc4de1..e94eb3b 100644
      }
  }
 diff --git a/app/src/main/kotlin/com/headunit/launcher/ui/NavPage.kt b/app/src/main/kotlin/com/headunit/launcher/ui/NavPage.kt
-index b60b340..4c02341 100644
+index b60b340..a28d6af 100644
 --- a/app/src/main/kotlin/com/headunit/launcher/ui/NavPage.kt
 +++ b/app/src/main/kotlin/com/headunit/launcher/ui/NavPage.kt
 @@ -272,7 +272,8 @@ internal fun BoxScope.RoutePreview(engine: NavEngine) {
@@ -2422,15 +2422,45 @@ index b60b340..4c02341 100644
              a.place?.let { p ->
                  var fav by remember { mutableStateOf(engine.places.isFavourite(p)) }
                  Pill(if (fav) L.t("Saved") else L.t("Save place"), fav, { fav = engine.places.toggleFavourite(p) },
-@@ -1321,7 +1323,7 @@ internal fun LiveFuelLine(engine: NavEngine, modifier: Modifier = Modifier, colu
+@@ -1321,9 +1323,12 @@ internal fun LiveFuelLine(engine: NavEngine, modifier: Modifier = Modifier, colu
      if (!engine.liveFuelOn()) return
      // (to the nearest 100 m: the line doesn't need redrawing for every metre)
      val driven = Math.round(engine.drivenThisRoute / 100.0) * 100.0
 -    val cost = engine.fuelCostOf(driven) ?: return
 +    val cost = engine.drivenCost() ?: return
      val c = LocalVw.current
-     val small = if (engine.isCar) 15.sp else 13.sp
+-    val small = if (engine.isCar) 15.sp else 13.sp
++    // (on the car screen it's read at arm's length: bigger, and in the main text colour)
++    val small = if (engine.isCar) 20.sp else 13.sp
++    val ink = if (engine.isCar) c.text else c.sub
++    val icon = if (engine.isCar) 19.dp else 14.dp
      val ev = engine.prefs.s(PreferenceKeys.FUEL_TYPE, "E10") == "EV"
+     val costText = L.t("{0} so far", formatMoney(engine.prefs, cost))
+     val distanceText = L.t("{0} driven", Geo.fmtDist(driven, engine.imperial))
+@@ -1331,17 +1336,17 @@ internal fun LiveFuelLine(engine: NavEngine, modifier: Modifier = Modifier, colu
+         Column(modifier.padding(top = 4.dp), verticalArrangement = Arrangement.spacedBy(3.dp)) {
+             Box(Modifier.width(100.dp).height(1.dp).background(c.line))
+             Row(verticalAlignment = Alignment.CenterVertically) {
+-                Icon(if (ev) Icons.Rounded.EvStation else Icons.Rounded.LocalGasStation, null, tint = c.sub, modifier = Modifier.size(14.dp))
+-                Text(costText, color = c.sub, fontSize = small, maxLines = 1, overflow = TextOverflow.Ellipsis, modifier = Modifier.padding(start = 5.dp))
++                Icon(if (ev) Icons.Rounded.EvStation else Icons.Rounded.LocalGasStation, null, tint = ink, modifier = Modifier.size(icon))
++                Text(costText, color = ink, fontSize = small, maxLines = 1, overflow = TextOverflow.Ellipsis, modifier = Modifier.padding(start = 5.dp))
+             }
+             Row(verticalAlignment = Alignment.CenterVertically) {
+-                Icon(Icons.Rounded.DirectionsCar, null, tint = c.sub, modifier = Modifier.size(14.dp))
+-                Text(distanceText, color = c.sub, fontSize = small, maxLines = 1, overflow = TextOverflow.Ellipsis, modifier = Modifier.padding(start = 5.dp))
++                Icon(Icons.Rounded.DirectionsCar, null, tint = ink, modifier = Modifier.size(icon))
++                Text(distanceText, color = ink, fontSize = small, maxLines = 1, overflow = TextOverflow.Ellipsis, modifier = Modifier.padding(start = 5.dp))
+             }
+         }
+     } else Row(modifier, verticalAlignment = Alignment.CenterVertically) {
+-        Icon(if (ev) Icons.Rounded.EvStation else Icons.Rounded.LocalGasStation, null, tint = c.sub, modifier = Modifier.size(14.dp))
+-        Text("$costText · $distanceText", color = c.sub, fontSize = small, maxLines = 1, overflow = TextOverflow.Ellipsis, modifier = Modifier.padding(start = 5.dp))
++        Icon(if (ev) Icons.Rounded.EvStation else Icons.Rounded.LocalGasStation, null, tint = ink, modifier = Modifier.size(icon))
++        Text("$costText · $distanceText", color = ink, fontSize = small, maxLines = 1, overflow = TextOverflow.Ellipsis, modifier = Modifier.padding(start = 5.dp))
+     }
+ }
+ 
 diff --git a/app/src/main/kotlin/com/headunit/launcher/ui/SettingsIndex.kt b/app/src/main/kotlin/com/headunit/launcher/ui/SettingsIndex.kt
 index 3556ef0..0ad3d47 100644
 --- a/app/src/main/kotlin/com/headunit/launcher/ui/SettingsIndex.kt
